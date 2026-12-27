@@ -23,20 +23,19 @@ clear there, the dots ask you one short question. Press <kbd>Enter</kbd> alone t
 
 ## Setup
 
-With [Rust](https://rustup.rs) installed:
+**[Download refine.exe](https://github.com/raphael-haziza/refine/releases/latest/download/refine.exe)**, put it in a folder
+where it can stay, and run it. There is nothing to install. The file is not signed, so Windows may warn you the first
+time: **More info**, then **Run anyway**.
 
-```powershell
-cd app
-cargo build --release
-```
-
-Run `app/target/release/refine.exe`, click its tray icon, then **Provider**:
+Click its tray icon, then **Provider**:
 
 | Who answers | How to set it up |
 |---|---|
 | **API key**, the fastest option<br>Anthropic, OpenAI, Gemini, OpenRouter | Copy the key, then pick **Use the copied … API key** |
 | **Subscription**<br>Claude, ChatGPT, Gemini | Install and sign in to [Claude Code](https://code.claude.com), [Codex](https://developers.openai.com/codex) or [Antigravity CLI](https://antigravity.google), then pick it. That provider's terms apply. |
 | **Local model**, or any address that speaks OpenAI's format | Copy its address, model and key on one line, such as `http://localhost:11434/v1 qwen3` |
+
+To build it yourself, with [Rust](https://rustup.rs): `cargo build --release` in `app`.
 
 ## Privacy
 

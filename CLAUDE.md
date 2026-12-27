@@ -24,6 +24,8 @@ cargo build --release
   `CARGO_TARGET_DIR` to another folder. Stop the running copy only if you started it, or after asking.
 - `refine.exe --demo` plays the dots, the question and the end for about 9 s without taking focus, skips the
   single-instance check, and logs how many frames came late: use it to check the look and the smoothness.
+- The public download is the `refine.exe` of the latest GitHub release. Build it with `RUSTFLAGS="--remap-path-prefix=C:\\Users\\User=~
+  -C target-feature=+crt-static"` in a separate `CARGO_TARGET_DIR`: no Visual C++ runtime needed, no personal path inside.
 - Never send synthetic keys or clicks to test the app. Limit captures to Refine's own window and delete them after.
 - The code is hand-formatted with long lines; don't run `cargo fmt` over it.
 - Failures are logged to `%TEMP%\refine.log`, some with window titles. Successes are not logged,
