@@ -1,36 +1,28 @@
 # Refine
 
-A tiny Windows tray app that sharpens your AI prompts where you type them. Select your text in any app, press
-**Win+Ctrl** then **P**, and a clearer version replaces it.
+Sharpens your AI prompts where you type them, in any Windows app. One small exe, written in Rust.
 
-| After Win+Ctrl | |
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/demo-dark.gif">
+  <img alt="A selected prompt, 'make it faster, it takes ages when i open it'. Four dots appear and ask 'What is slow to open?'. After the answer, 'the settings page', the prompt is replaced by a precise one." src="docs/demo-light.gif">
+</picture>
+
+Select your text, press **Win+Ctrl**, then:
+
+| | |
 |---|---|
-| **P** | Rewrite the selection as a precise English prompt |
-| **C** | Open a small bar: ask about the selection, or say how to change it (Ctrl+Enter always asks) |
-| **Z** | Undo the last rewrite |
+| **P** | Rewrite it as a precise prompt, in the same language |
+| **Z** | Undo |
 | **Esc** | Cancel |
 
-It is a single exe of about 0.5 MB, written in Rust directly on Win32.
+Refine asks a short question only when your text never says what to act on. Press Enter alone to skip it.
 
-## Who answers
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/examples-dark.png">
+  <img alt="Two rough prompts, one in French, next to the precise versions Refine pastes, each in its own language." src="docs/examples-light.png">
+</picture>
 
-Click the tray icon, then **Provider**:
-
-- **A subscription you already have.** Claude, ChatGPT or Gemini, through the provider's own app
-  ([Claude Code](https://code.claude.com), [Codex](https://developers.openai.com/codex),
-  [Antigravity CLI](https://antigravity.google)), installed and signed in. Refine never sees your login. Your use
-  stays subject to that provider's terms.
-- **An API key.** Copy it, open the menu, click "Use the copied ... API key". Anthropic, OpenAI, Gemini and OpenRouter
-  keys are recognised.
-- **Anything that speaks OpenAI's format**, including local models. Copy one line with the address, the model and, if
-  needed, the key, such as `http://localhost:11434/v1 qwen3`, then use the same menu.
-
-A choice is tested with a tiny request before it is used. API keys are kept in Windows Credential Manager. An API key
-is usually faster than a subscription.
-
-The text you select, and the name and title of the window it comes from, are sent to the provider you choose.
-
-## Build
+## Setup
 
 With [Rust](https://rustup.rs) installed:
 
@@ -39,4 +31,14 @@ cd app
 cargo build --release
 ```
 
-The app is then `app/target/release/refine.exe`. Turn on **Start with Windows** from its tray menu.
+Run `app/target/release/refine.exe`, then click its tray icon and choose a **Provider**:
+
+- **An API key** (Anthropic, OpenAI, Gemini or OpenRouter), the fastest option: copy it, then pick "Use the copied ...
+  API key". It is kept in Windows Credential Manager.
+- **A Claude, ChatGPT or Gemini subscription**, through [Claude Code](https://code.claude.com),
+  [Codex](https://developers.openai.com/codex) or [Antigravity CLI](https://antigravity.google), installed and signed in.
+  That provider's terms apply.
+- **A local model**, or anything else that speaks OpenAI's format: copy its address, model and key on one line, such as
+  `http://localhost:11434/v1 qwen3`.
+
+The selected text, with its window's name and title, is sent to the provider you choose.
