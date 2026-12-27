@@ -62,10 +62,10 @@ unsafe fn copy_key(hwnd: HWND) -> u16 {
     if ["ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS", "mintty", "org.wezfurlong.wezterm"].contains(&class.as_str()) { VK_INSERT } else { b'C' as u16 }
 }
 
-/// Copies the selection with a synthetic copy shortcut, waiting up to `timeout_ms` for the app to
+/// Copies the selection with a synthetic copy shortcut, waiting up to 900 ms for the app to
 /// write the clipboard, then puts the user's clipboard back. None when nothing was copied
 /// (usually: nothing selected), keys stay held, or the clipboard is locked.
-pub unsafe fn copy_selection(main: HWND, timeout_ms: u64) -> Option<String> {
+pub unsafe fn copy_selection(main: HWND) -> Option<String> {
     if !wait_keys_up() { return None; }
     let Some((saved, ours)) = user_clipboard(main) else { log("copy: another app holds the clipboard"); return None };
     let seq = GetClipboardSequenceNumber();
@@ -79,7 +79,7 @@ pub unsafe fn copy_selection(main: HWND, timeout_ms: u64) -> Option<String> {
         if now != last { (last, changed) = (now, Instant::now()); }
         let settled = now != seq && changed.elapsed() >= Duration::from_millis(40);
         if settled && IsClipboardFormatAvailable(CF_UNICODETEXT as u32) != 0 { break; }
-        if t.elapsed() > Duration::from_millis(timeout_ms) { break; }
+        if t.elapsed() > Duration::from_millis(900) { break; }
         wait(5);
     }
     if GetClipboardSequenceNumber() == seq {

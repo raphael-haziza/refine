@@ -59,7 +59,7 @@ impl Provider {
         let route = |format, url: &str, model: &str, effort| Some(Api { format, url: url.into(), key: secret.into(), model: model.into(), effort });
         match self {
             Plan(_) => None,
-            Anthropic => route(Format::Anthropic, "https://api.anthropic.com/v1/messages", "claude-opus-5-5", "low"),
+            Anthropic => route(Format::Anthropic, "https://api.anthropic.com/v1/messages", "claude-sonnet-5-6", "medium"),
             OpenAi => route(Format::OpenAi, "https://api.openai.com/v1/chat/completions", "gpt-6.1-terra", "low"),
             Google => route(Format::OpenAi, "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "gemini-helium", "low"),
             OpenRouter => route(Format::OpenAi, "https://openrouter.ai/api/v1/chat/completions", "", ""), // the account's default model

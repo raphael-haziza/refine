@@ -1,43 +1,45 @@
-// The life of a rewrite: the shortcut picks up the selection, Claude rewrites it, and the result
-// is pasted over it, or waits for its window to come back.
+// The life of a rewrite: the shortcut picks up the selection, the provider rewrites it, perhaps
+// after one question, and the result is pasted over it, or waits for its window to come back.
 
 use std::cell::RefCell;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
+use serde_json::{json, Value};
+use windows_sys::Win32::System::Threading::{GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
 
 use crate::clipboard::*;
 use crate::hotkey::{Action, PASTED_IN};
-use crate::indicator::{dot_hide, dot_show, Dot, Motion};
+use crate::indicator::{dot_show, Dot};
 use crate::provider::{self, stream_reply};
 use crate::win::*;
-use crate::{bar, tray};
+use crate::{ask, tray};
 
-/// P: refine into precise English, shaped as a good prompt.
+/// P: refine the wording, in the text's own language, shaped as a good prompt.
 const REFINE_PROMPT: &str = include_str!("system_prompt.txt");
 const MAX_CHARS: usize = 20_000;
 // A finished result waits this long for its window to come back, then it is dropped.
 const RESULT_TTL: Duration = Duration::from_secs(600);
 
-// The job waiting for Claude (0 = none): Esc clears it, and its request stops at the next fragment.
+// The job waiting for its answer (0 = none): Esc clears it, and its request stops at the next fragment.
 static ACTIVE_JOB: AtomicU64 = AtomicU64::new(0);
-// The last rewrite pasted into an app: for Undo and Explain.
-pub static LAST: Mutex<Option<Last>> = Mutex::new(None);
+// The last rewrite pasted into an app, for Undo.
+static LAST: Mutex<Option<Last>> = Mutex::new(None);
 
-pub struct Last { target: HWND, pub original: String, pub result: String, pub at: Instant }
+struct Last { target: HWND, original: String }
 unsafe impl Send for Last {}
 
 // A job lives from the shortcut until its result is pasted (or parked on the clipboard).
-// `result` is set once Claude answers; until then Esc cancels it.
-struct Job { id: u64, target: HWND, original: String, lead: String, trail: String, result: Option<(String, Instant)> }
+// `chat` is what was said for it: the text, then the question and its answer if there is one.
+// `result` is set once the rewrite is there; until then Esc cancels it.
+struct Job { id: u64, target: HWND, original: String, app: String, chat: Vec<Value>, result: Option<(String, Instant)> }
 
 // The current job and the last id given. Borrows are short: nothing pumps messages inside one.
 thread_local! { static JOB: RefCell<(Option<Job>, u64)> = const { RefCell::new((None, 0)) }; }
 
 fn job<R>(f: impl FnOnce(&mut Option<Job>) -> R) -> R { JOB.with(|j| f(&mut j.borrow_mut().0)) }
 
-/// Whether Claude is still working on one.
+/// Whether one is still being made.
 pub fn is_running() -> bool { job(|j| j.as_ref().is_some_and(|j| j.result.is_none())) }
 
 /// Win+Ctrl was pressed: the letter is most likely P, so get ready for it.
@@ -46,33 +48,23 @@ pub unsafe fn prepare() { provider::prepare(REFINE_PROMPT, &app_context(GetForeg
 /// The letter after Win+Ctrl was pressed.
 pub unsafe fn on_hotkey(action: Action) {
     let (main, busy) = (main_hwnd(), tray::paused() || is_running());
-    // The waiting chip is up: every way out of here must end it, or it stays on screen.
-    if bar::is_open() && action == Action::Bar { dot_hide(); return bar::focus(); }
-    if busy || bar::is_open() { return dot_show(Dot::Cancel); }
+    // The waiting dots are up: every way out of here must end them, or they stay on screen.
+    if busy { return dot_show(Dot::Cancel); }
     // A finished result still waiting for its window is dropped in favour of the new request.
     job(|j| *j = None);
     if action == Action::Undo { return undo_last(); }
     let target = GetForegroundWindow();
     // No usable window in front, e.g. Refine's own hidden window right after its tray menu.
     if target.is_null() || target == main { log("copy: no app window in front"); return dot_show(Dot::Error); }
-    // C works without a selection too: the result is then typed in at the cursor. It waits less
-    // for a copy that may never come, so the bar opens quickly.
-    let bar_open = action == Action::Bar;
-    let text = match copy_selection(main, if bar_open { 450 } else { 900 }) {
-        Some(t) => t,
-        None if bar_open => String::new(),
-        None => return dot_show(Dot::Error),
-    };
-
-    let (lead, core, trail) = split_ws(&text);
-    if (core.is_empty() && !bar_open) || core.chars().count() > MAX_CHARS { log("copy: selection empty or too long"); return dot_show(Dot::Error); }
-    let p = bar::Pending { target, lead: lead.to_string(), core: core.to_string(), trail: trail.to_string(), text, app: app_context(target) };
-    if bar_open {
-        // Ask for the instruction first; the job starts when the bar is sent.
-        dot_show(Dot::Cancel);
-        return bar::open(p, None);
-    }
-    start_job(p);
+    let Some(text) = copy_selection(main) else { return dot_show(Dot::Error) };
+    let core = split_ws(&text).1.to_string();
+    if core.is_empty() || core.chars().count() > MAX_CHARS { log("copy: selection empty or too long"); return dot_show(Dot::Error); }
+    JOB.with(|j| {
+        let (job, id) = &mut *j.borrow_mut();
+        *id += 1;
+        *job = Some(Job { id: *id, target, original: text, app: app_context(target), chat: vec![json!({"role": "user", "content": format!("<selection>{core}</selection>")})], result: None });
+    });
+    request();
 }
 
 /// Undoes the last rewrite from anywhere: its app comes back to the front and gets Ctrl+Z. If
@@ -112,33 +104,35 @@ unsafe fn app_context(hwnd: HWND) -> String {
     format!("{exe} (window: \"{title}\")")
 }
 
-unsafe fn start_job(p: bar::Pending) {
-    let (app, content) = (p.app.clone(), p.core.clone());
-    let id = begin_job(p, Motion::Lap);
-    std::thread::spawn(move || {
-        let r = stream_reply(REFINE_PROMPT, &app, &[serde_json::json!({"role": "user", "content": content})],
-            |_| ACTIVE_JOB.load(Ordering::SeqCst) == id);
-        post_result(id, r);
-    });
-}
-
-pub unsafe fn post_result(id: u64, r: Result<String, String>) {
-    if let Err(e) = &r { log(e); }
-    post_box(WM_APP_RESULT, id as usize, r);
-}
-
-/// Registers the job and shows the working chip; its result arrives later as WM_APP_RESULT.
-pub unsafe fn begin_job(p: bar::Pending, motion: Motion) -> u64 {
-    let bar::Pending { target, text, lead, trail, .. } = p;
-    let id = JOB.with(|j| {
-        let (job, last_id) = &mut *j.borrow_mut();
-        *last_id += 1;
-        *job = Some(Job { id: *last_id, target, original: text, lead, trail, result: None });
-        *last_id
-    });
+/// Sends the job's conversation; the reply arrives as WM_APP_RESULT.
+fn request() {
+    let Some((id, app, chat)) = job(|j| j.as_ref().map(|j| (j.id, j.app.clone(), j.chat.clone()))) else { return };
     ACTIVE_JOB.store(id, Ordering::SeqCst);
-    dot_show(Dot::Working(motion));
-    id
+    dot_show(Dot::Working);
+    std::thread::spawn(move || {
+        let r = stream_reply(REFINE_PROMPT, &app, &chat, |_| ACTIVE_JOB.load(Ordering::SeqCst) == id);
+        if let Err(e) = &r { log(e); }
+        post_box(WM_APP_RESULT, id as usize, r);
+    });
+}
+
+/// The question a reply asks instead of rewriting: "@ask", then the question.
+fn question(reply: &str) -> Option<&str> {
+    let q = reply.trim_start().strip_prefix("@ask").filter(|q| q.starts_with(char::is_whitespace))?;
+    q.trim().lines().next()
+}
+
+/// Enter in the question: its answer goes back to the provider, in the same conversation.
+pub unsafe fn on_answer() {
+    let Some(answer) = ask::close() else { return };
+    if let Some(target) = job(|j| j.as_ref().map(|j| j.target)) { SetForegroundWindow(target); }
+    reply(&answer);
+}
+
+/// Adds the answer (empty: none was given) and asks for the rewrite.
+fn reply(answer: &str) {
+    job(|j| if let Some(j) = j { j.chat.push(json!({"role": "user", "content": format!("<answer>{answer}</answer>")})); });
+    request();
 }
 
 pub unsafe fn on_result(id: u64, result: Result<String, String>) {
@@ -150,6 +144,17 @@ pub unsafe fn on_result(id: u64, result: Result<String, String>) {
             tray::set_tip(&format!("Refine: {}", e.chars().take(100).collect::<String>()));
             tray::notify("No answer", &provider::clip(&e));
             dot_show(Dot::Error);
+        }
+        // A text that itself starts with "@ask" is never taken for a question.
+        Ok(t) if question(&t).is_some() && !job(|j| j.as_ref().unwrap().original.trim_start().starts_with("@ask")) => {
+            let q: String = question(&t).unwrap().chars().take(90).collect();
+            let (first, target, app) = job(|j| { let j = j.as_mut().unwrap(); let first = j.chat.len() == 1; j.chat.push(json!({"role": "assistant", "content": t})); (first, j.target, j.app.clone()) });
+            if !first { return on_result(id, Err("it asked twice instead of rewriting".into())); }
+            // Gone to another window meanwhile: don't take the keyboard there, rewrite as is.
+            if GetForegroundWindow() != target { return reply(""); }
+            ACTIVE_JOB.store(id, Ordering::SeqCst); // Esc still cancels
+            ask::open(&q);
+            provider::prepare(REFINE_PROMPT, &app);
         }
         Ok(t) => {
             job(|j| j.as_mut().unwrap().result = Some((t, Instant::now())));
@@ -171,9 +176,9 @@ pub unsafe fn deliver() -> bool {
         slot.take_if(|j| j.result.is_some() && GetForegroundWindow() == j.target)
     });
     let Some(done) = done else { return false };
-    let out = rejoin(&done.lead, &done.result.as_ref().unwrap().0, &done.trail);
-    // With no selection there is nothing to compare: the result goes in at the cursor.
-    let unchanged = if done.original.is_empty() { wait_keys_up() } else { copy_selection(main, 900).is_some_and(|t| same_text(&t, &done.original)) };
+    let (lead, _, trail) = split_ws(&done.original);
+    let out = rejoin(lead, &done.result.as_ref().unwrap().0, trail);
+    let unchanged = copy_selection(main).is_some_and(|t| same_text(&t, &done.original));
     // The user switched windows meanwhile: keep the result for when they come back.
     if GetForegroundWindow() != done.target { job(|j| *j = Some(done)); return false; }
     if !unchanged {
@@ -184,19 +189,20 @@ pub unsafe fn deliver() -> bool {
     if !paste(main, &out) { dot_show(Dot::Error); return true; }
     PASTED_IN.store(done.target as isize, Ordering::SeqCst);
     dot_show(Dot::Done);
-    *LAST.lock().unwrap() = Some(Last {
-        target: done.target, original: done.original.trim().to_string(), result: out.trim().to_string(), at: Instant::now(),
-    });
+    *LAST.lock().unwrap() = Some(Last { target: done.target, original: done.original.trim().to_string() });
     true
 }
 
 fn same_text(a: &str, b: &str) -> bool { a.replace("\r\n", "\n") == b.replace("\r\n", "\n") }
 
+/// Esc, or a click away from the question: gives up on the running job.
 pub unsafe fn cancel_job() {
-    if job(|j| j.take_if(|j| j.result.is_none()).is_some()) {
-        bar::stop_stream();
-        dot_show(Dot::Cancel);
-    }
+    let Some(j) = job(|j| j.take_if(|j| j.result.is_none())) else { return };
+    ACTIVE_JOB.store(0, Ordering::SeqCst);
+    dot_show(Dot::Cancel);
+    // The keyboard goes back to the app, unless the user already clicked into another one.
+    let ours = GetWindowThreadProcessId(GetForegroundWindow(), null_mut()) == GetCurrentThreadId();
+    if ask::close().is_some() && ours { SetForegroundWindow(j.target); }
 }
 
 /// Leading whitespace, the text, trailing whitespace: the selection's surrounding spaces and
@@ -220,6 +226,13 @@ pub fn escape() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn questions() {
+        assert_eq!(question("@ask\nWhich page is slow?\n"), Some("Which page is slow?"));
+        assert_eq!(question("@ask Which page?"), Some("Which page?"));
+        for t in ["@ask", "@asking for a friend", "Explain what @ask\nmeans", "Fix it"] { assert_eq!(question(t), None, "{t}"); }
+    }
 
     #[test]
     fn whitespace_round_trip() {

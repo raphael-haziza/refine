@@ -10,9 +10,9 @@ use crate::win::*;
 
 /// What the letter after Win+Ctrl asks for; travels as WM_APP_TRIGGER's wParam.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Action { Refine, Bar, Undo }
+pub enum Action { Refine, Undo }
 
-const KEYS: [(u8, Action); 3] = [(b'P', Action::Refine), (b'C', Action::Bar), (b'Z', Action::Undo)];
+const KEYS: [(u8, Action); 2] = [(b'P', Action::Refine), (b'Z', Action::Undo)];
 
 impl Action {
     pub fn from_wparam(wp: usize) -> Option<Action> { KEYS.iter().map(|k| k.1).find(|&a| a as usize == wp) }
@@ -42,7 +42,7 @@ pub fn time_left() -> Option<Duration> {
 }
 
 // Win+Ctrl arms the leader when the first of the two comes up, if no other key was pressed while
-// both were down; the next key picks the action (P, C or Z) and is swallowed. Keys pressed before
+// both were down; the next key picks the action (P or Z) and is swallowed. Keys pressed before
 // the second modifier don't matter, so Ctrl+C rolls into it with Ctrl still held. Esc while Claude
 // is still working cancels the job. Our own injected keys are ignored. (Not Win+Alt: in many apps a
 // released Alt focuses the menu bar, which then swallows our Ctrl+C. Ctrl has no such effect,
@@ -149,11 +149,10 @@ mod tests {
     #[test]
     fn leader_keys() {
         assert!(matches!(leader_key(b'P' as u16), Leader::Act(Action::Refine)));
-        assert!(matches!(leader_key(b'C' as u16), Leader::Act(Action::Bar)));
         assert!(matches!(leader_key(VK_LCONTROL), Leader::Ignore));
         assert!(matches!(leader_key(VK_ESCAPE), Leader::Cancel));
         assert!(matches!(leader_key(b'Z' as u16), Leader::Act(Action::Undo)));
-        assert!(matches!(leader_key(b'T' as u16), Leader::Drop));
+        assert!(matches!(leader_key(b'C' as u16), Leader::Drop));
     }
 
     #[test]

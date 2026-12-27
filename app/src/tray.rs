@@ -7,7 +7,7 @@ use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::UI::Shell::*;
 
 use crate::clipboard::clipboard_text;
-use crate::indicator::{frame, paint, Dot, Motion, CHIP_HALF};
+use crate::indicator::paint_icon;
 use crate::provider::{self, Provider};
 use crate::win::*;
 
@@ -58,12 +58,9 @@ pub unsafe fn refresh_tray(op: u32) {
 /// The indicator's four dots, drawn in the taskbar's ink; dimmed while paused.
 pub unsafe fn make_icon(paused: bool) -> HICON {
     let s = GetSystemMetrics(SM_CXSMICON);
-    let (dc, bits) = dib(s);
+    let (dc, bits) = dib(s, s);
     let px = std::slice::from_raw_parts_mut(bits, (s * s) as usize);
-    // The chip itself, filling the icon, frozen mid-lap; all dots dim while paused.
-    let mut sc = frame(Dot::Working(Motion::Lap), 0.5, 0.0).unwrap();
-    for (i, d) in sc.dots.iter_mut().enumerate() { d[3] = if paused { 0.3 } else if i == 0 { 1.0 } else { 0.35 }; }
-    paint(px, s, &sc, s as f32 / (2.0 * CHIP_HALF), theme_is_light("SystemUsesLightTheme"), false, true);
+    paint_icon(px, s, theme_is_light("SystemUsesLightTheme"), paused);
     let bmp = GetCurrentObject(dc, OBJ_BITMAP as u32);
     DeleteDC(dc); // a bitmap must not be selected into a DC when the icon is built from it
     let mask_bits = vec![0u8; (((s + 15) / 16 * 2) * s) as usize];

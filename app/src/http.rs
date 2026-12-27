@@ -22,10 +22,9 @@ fn body(api: &Api, prompt: &str, context: &str, messages: &[Value]) -> Value {
             let size = serde_json::to_string(messages).map_or(0, |s| s.len());
             let mut system = vec![json!({"type": "text", "text": prompt, "cache_control": {"type": "ephemeral"}})];
             if !context.is_empty() { system.push(json!({"type": "text", "text": context})); }
-            // Fast mode at low effort: faster than a smaller model with thinking off, and it scored
-            // as well on the prompt eval. Its brief thinking counts toward max_tokens.
+            // The model's brief thinking counts toward max_tokens.
             json!({
-                "max_tokens": (size + 4096).min(32_000), "speed": "fast",
+                "max_tokens": (size + 4096).min(32_000),
                 "output_config": {"effort": api.effort}, "system": system, "messages": messages,
             })
         }

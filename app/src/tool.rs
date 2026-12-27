@@ -38,7 +38,7 @@ impl Tool {
     fn args(self, system: &str) -> Vec<&str> {
         match self {
             // No tools, settings, plugins or saved session: only the prompt and the text.
-            Tool::Claude => vec!["-p", "--model", "claude-opus-5-5", "--effort", "low", "--system-prompt", system, "--tools", "",
+            Tool::Claude => vec!["-p", "--model", "claude-opus-5-6", "--effort", "low", "--system-prompt", system, "--tools", "",
                 "--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence",
                 "--input-format", "stream-json", "--output-format", "stream-json", "--include-partial-messages", "--verbose"],
             Tool::Codex => vec!["app-server"],

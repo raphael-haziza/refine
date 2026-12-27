@@ -2,7 +2,7 @@
 
 pub use std::mem::{size_of, zeroed};
 pub use std::ptr::{null, null_mut};
-pub use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
+pub use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering};
 pub use windows_sys::Win32::Foundation::*;
 pub use windows_sys::Win32::Graphics::Gdi::*;
 pub use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
@@ -17,13 +17,8 @@ pub const WM_APP_CANCEL: u32 = WM_APP + 3;
 pub const WM_APP_TRIGGER: u32 = WM_APP + 4; // wParam = Action
 pub const WM_APP_ARMED: u32 = WM_APP + 5;
 pub const WM_APP_DISARM: u32 = WM_APP + 6;
-pub const WM_APP_BAR_DONE: u32 = WM_APP + 7; // close the instruction bar
-pub const WM_APP_BAR_SEND: u32 = WM_APP + 8; // wParam = 1 to ask, 0 to let Claude choose
-pub const WM_APP_BAR_DELTA: u32 = WM_APP + 9; // wParam = stream, lParam = Box<String>
-pub const WM_APP_BAR_END: u32 = WM_APP + 10; // wParam = stream, lParam = Box<Result<String, String>>
-pub const WM_APP_BAR_CHIP: u32 = WM_APP + 11; // wParam = index of the clicked chip
-
-pub const WM_APP_PROVIDER: u32 = WM_APP + 12; // lParam = Box<provider::Tried>
+pub const WM_APP_ANSWER: u32 = WM_APP + 7; // the question was answered
+pub const WM_APP_PROVIDER: u32 = WM_APP + 8; // lParam = Box<provider::Tried>
 
 /// The hidden window that receives every message above.
 pub static MAIN: AtomicIsize = AtomicIsize::new(0);
@@ -55,11 +50,11 @@ pub unsafe fn force_foreground(hwnd: HWND) {
     AttachThreadInput(me, fg, 0);
 }
 
-pub unsafe fn dib(size: i32) -> (HDC, *mut u32) {
+pub unsafe fn dib(width: i32, height: i32) -> (HDC, *mut u32) {
     let mut bi: BITMAPINFO = zeroed();
     bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-    bi.bmiHeader.biWidth = size;
-    bi.bmiHeader.biHeight = -size;
+    bi.bmiHeader.biWidth = width;
+    bi.bmiHeader.biHeight = -height;
     bi.bmiHeader.biPlanes = 1;
     bi.bmiHeader.biBitCount = 32;
     bi.bmiHeader.biCompression = BI_RGB;

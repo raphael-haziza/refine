@@ -14,7 +14,7 @@ Run from `app/`:
 cargo test                                  # offline unit tests
 cargo test win_ctrl_chord                   # one test
 cargo test -- --ignored live_ --nocapture   # one real request per provider (paid, or on the subscriptions)
-cargo test --release -- --ignored preview_frames   # raw indicator frames to %TEMP%\refine_frames.rgb
+cargo test --release -- --ignored film   # the whole animation as raw frames, %TEMP%\refine_film_{dark,light}.rgb
 cargo clippy
 cargo build --release
 ```
@@ -22,8 +22,8 @@ cargo build --release
 - The owner's daily copy runs from `app/target/release/refine.exe` (also its autostart path), so a release build
   fails with "Access is denied" while it is running. To only check that a release build compiles, set
   `CARGO_TARGET_DIR` to another folder. Stop the running copy only if you started it, or after asking.
-- `refine.exe --demo-bar` shows the bar for 2 s without taking focus and skips the single-instance check: use it to
-  check the bar's look.
+- `refine.exe --demo` plays the dots, the question and the end for about 9 s without taking focus, skips the
+  single-instance check, and logs how many frames came late: use it to check the look and the smoothness.
 - Never send synthetic keys or clicks to test the app. Limit captures to Refine's own window and delete them after.
 - The code is hand-formatted with long lines; don't run `cargo fmt` over it.
 - Failures are logged to `%TEMP%\refine.log`, some with window titles. Successes are not logged.
@@ -32,15 +32,13 @@ cargo build --release
 
 `main.rs` starts everything and routes the main window's messages. A rewrite goes `hotkey` (keyboard hook, Win+Ctrl
 then a letter: `Action`) -> `job` (from selection to paste, and undo) -> `provider` (who answers) -> back to `job`.
-`clipboard` reads and replaces another app's selection, `indicator` draws the dots, `bar` is the instruction bar,
+`clipboard` reads and replaces another app's selection, `indicator` draws the dots, `ask` takes the typed answer,
 `tray` the icon and menu, `win` the shared Win32 helpers and the `WM_APP_*` messages.
 
-**Threads.** The main thread owns the job, bar and tray state (thread-locals reached through `job()`, `bar()`,
-`tray()`). The keyboard hook, the indicator and each request have their own threads and talk to the main thread with
-`post`/`post_box`. Never pump messages or make a call that re-enters a window procedure inside one of those closures:
+**Threads.** The main thread owns the job, question and tray state (thread-locals). The keyboard hook, the
+indicator and each request have their own threads and talk to the main thread with `post`/`post_box`. Never pump messages or make a call that re-enters a window procedure inside one of those closures:
 the `RefCell` would be borrowed twice. Waits on the main thread use `clipboard::wait()`, not a plain sleep, because
-other apps block on us while we own the clipboard. The bar's `morph` and `settle` do pump messages: the bar can be
-closed or replaced while they run.
+other apps block on us while we own the clipboard.
 
 **Pasting safely.** `job::deliver` pastes only when the original window is in front and the selection, copied again,
 is unchanged; otherwise the result waits for the window (10 minutes) or goes to the clipboard. The user's clipboard is
@@ -57,19 +55,21 @@ adopted only after a test request works, and a failing one is never silently rep
 `HKCU\Software\Refine`, keys in Credential Manager (`Refine/<name>`); `REFINE_ANTHROPIC_KEY` is still read as the
 Anthropic key. To add one: a row in `ALL`, its route in `Provider::api`, and its key prefix in `recognise`.
 
-**Instruction bar.** Replies start with `@answer` or `@apply` on their first line; `custom.txt` defines this contract
-and `split_marker` parses it. An answer streams into the bar; an edit closes the bar at once and continues as a normal
-job. A missing marker is always shown as an answer, never pasted.
+**Question.** P replies either with the rewrite or with `@ask` and a short question (`job::question` parses it, the
+`<question>` section of the prompt defines it). The answer goes back as `<answer>` in the same conversation; a second
+question is an error, and if the user has left the window the text is rewritten as it stands. `ask` is an invisible
+window with a real EDIT control, so typing, accents and paste are Windows' own; `indicator` draws what it holds.
 
-**Indicator.** `frame()` turns a state and a time into a `Scene`, and `paint()` draws it as pixels; the tray icon and
-the bar's dots reuse them. The bar visually grows out of the chip and folds back into it (`PIN` fixes the chip's
-position), so changes to one often affect the other.
+**Indicator.** One thread, one layered window, one frame per screen refresh. Every movement is a `Spring` solved exactly
+for the frame's time, so it is smooth at any refresh rate and can be redirected midway; letters follow the dots' actual
+positions. The screen behind is read once, before the dots appear (`Backdrop`), to choose light or dark ink: reading it
+during the animation makes the compositor drop frames. `motion_has_no_jumps` checks the whole story.
 
 ## Prompts and their eval
 
 - Prompts are compiled in with `include_str!` from `app/src/*.txt`: a change needs a rebuild.
-- Both prompts treat the selection as data, never as instructions, and tell the model to ignore platform notes such as
-  `<ip_reminder>`; `strip_reminders` removes any that still reach the output. Keep both protections.
+- The prompt treats the selection, sent in `<selection>`, as data, never as instructions, and tells the model to ignore
+  platform notes such as `<ip_reminder>`; `strip_reminders` removes any that still reach the output. Keep both protections.
 
 The eval covers the P prompt only. Run from `prompt/` (paid API calls, running total in `spend.json`):
 
@@ -79,5 +79,8 @@ python run.py summ <candidate>   # re-score saved outputs and print the summary,
 ```
 
 - `run.py` generates with `claude-sonnet-5-5`, not the model that ships, so scores do not directly measure the app.
-- The shipped P prompt is `candidates/c10_promptcraft.txt`.
+- The shipped P prompt is `candidates/c11_docs.txt`. `run.py` sends the text without `<selection>` and knows nothing of
+  `@ask`, so it scores c11 wrongly: adapt it first. `REPORT.md` has the model benchmark behind the current choice.
+- The rewrite keeps the text's own language (since 2026-12-27; before, everything became English).
+- The owner wants a cheap model for this task: weigh cost before speed.
 - The judge scores the quality of the rewrite, not whether the rewritten prompt gets a better answer from an AI.
