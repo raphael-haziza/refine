@@ -10,7 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::f32::consts::PI;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -45,8 +45,10 @@ const UNDO_KEY: u8 = b'Z';
 const LEADER_TIMEOUT: Duration = Duration::from_secs(2);
 const KEY_VAR: &str = "REFINE_ANTHROPIC_KEY";
 const MAX_CHARS: usize = 20_000;
+// A finished result waits this long for its window to come back, then it is dropped.
+const RESULT_TTL: Duration = Duration::from_secs(600);
 
-const WM_APP_RESULT: u32 = WM_APP + 1;
+const WM_APP_RESULT: u32 = WM_APP + 1; // wParam = job, lParam = Box<Result<String, String>>
 const WM_APP_TRAY: u32 = WM_APP + 2;
 const WM_APP_CANCEL: u32 = WM_APP + 3;
 const WM_APP_TRIGGER: u32 = WM_APP + 4; // wParam = mode index
@@ -67,15 +69,16 @@ const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
 static MAIN: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(u32::MAX);
-static CANCELLED: AtomicBool = AtomicBool::new(false);
-static JOB_ACTIVE: AtomicBool = AtomicBool::new(false);
+// The job waiting for Claude (0 = none): Esc clears it, and its request stops at the next fragment.
+static ACTIVE_JOB: AtomicU64 = AtomicU64::new(0);
+// The window holding our last paste while nothing was typed there since: only then is Ctrl+Z ours.
+static PASTED_IN: AtomicIsize = AtomicIsize::new(0);
 static KEY: OnceLock<String> = OnceLock::new();
 // What the indicator shows, since when, and how far the dots were already merged when it
 // started (so a result arriving mid-merge continues from there); None = hidden.
 // WAKE is signalled on every change.
 static INDICATOR: Mutex<Option<(Dot, Instant, f32)>> = Mutex::new(None);
 static WAKE: AtomicIsize = AtomicIsize::new(0);
-static RESULT: Mutex<Option<(u64, Result<String, String>)>> = Mutex::new(None);
 // Set when Win+Ctrl fires: the next key within LEADER_TIMEOUT picks the mode.
 static ARMED_AT: Mutex<Option<Instant>> = Mutex::new(None);
 // The running job's mode, so the indicator plays that mode's motion.
@@ -95,7 +98,7 @@ enum Dot { Ready, Working, Done, Parked, Cancel, Error }
 
 // A job lives from the shortcut until its result is pasted (or parked on the clipboard).
 // `result` is set once Claude answers; until then Esc cancels it.
-struct Job { id: u64, target: HWND, original: String, lead: String, trail: String, result: Option<String> }
+struct Job { id: u64, target: HWND, original: String, lead: String, trail: String, result: Option<(String, Instant)> }
 
 struct App {
     main: HWND,
@@ -103,7 +106,7 @@ struct App {
     next_id: u64,
     job: Option<Job>,
     // Clipboard to put back once the app has read our paste, and the sequence number of our paste.
-    pending_restore: Option<(Vec<(u32, Vec<u8>)>, u32)>,
+    pending_restore: Option<(ClipData, u32)>,
     icon: HICON,
     tip: String,
 }
@@ -194,7 +197,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_APP_TRIGGER => on_hotkey(wp),
         WM_APP_BAR_CHIP => bar::chip(wp),
         WM_APP_ARMED => {
-            let busy = bar::is_open() || with(|a| a.paused || a.job.as_ref().is_some_and(|j| j.result.is_none()));
+            let busy = with(|a| a.paused || a.job.as_ref().is_some_and(|j| j.result.is_none()));
             if busy { *ARMED_AT.lock().unwrap() = None; } else {
                 *PIN.lock().unwrap() = None;
                 dot_show(Dot::Ready);
@@ -209,9 +212,14 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_TIMER if wp == TIMER_LEADER => {
             KillTimer(hwnd, TIMER_LEADER);
             let mut armed = ARMED_AT.lock().unwrap();
-            if armed.is_some_and(|t| t.elapsed() >= LEADER_TIMEOUT) { *armed = None; drop(armed); dot_show(Dot::Cancel); }
+            if let Some(t) = *armed {
+                // The timer can tick a little early, or belong to an earlier Win+Ctrl: wait the rest.
+                let left = LEADER_TIMEOUT.saturating_sub(t.elapsed());
+                if !left.is_zero() { SetTimer(hwnd, TIMER_LEADER, left.as_millis() as u32 + 1, None); }
+                else { *armed = None; drop(armed); dot_show(Dot::Cancel); }
+            }
         }
-        WM_APP_RESULT => on_result(),
+        WM_APP_RESULT => on_result(wp as u64, *Box::from_raw(lp as *mut Result<String, String>)),
         WM_APP_CANCEL => cancel_job(),
         WM_APP_TRAY if matches!(lp as u32, WM_RBUTTONUP | WM_LBUTTONUP) => tray_menu(),
         WM_TIMER if wp == TIMER_RESTORE => {
@@ -235,11 +243,12 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 /// `action`: a mode (P/C) or UNDO.
 unsafe fn on_hotkey(action: usize) {
     KillTimer(with(|a| a.main), TIMER_LEADER);
-    // A finished result still waiting for its window is dropped in favour of the new request.
     let (main, busy) = with(|a| (a.main, a.paused || a.job.as_ref().is_some_and(|j| j.result.is_none())));
     // The waiting chip is up: every way out of here must end it, or it stays on screen.
     if bar::is_open() && action == CUSTOM { dot_hide(); return bar::focus(); }
     if busy || bar::is_open() { return dot_show(Dot::Cancel); }
+    // A finished result still waiting for its window is dropped in favour of the new request.
+    with(|a| a.job = None);
     if action == UNDO { return undo_last(); }
     let target = GetForegroundWindow();
     // No usable window in front, e.g. Refine's own hidden window right after its tray menu.
@@ -264,15 +273,21 @@ unsafe fn on_hotkey(action: usize) {
     start_job(p, action);
 }
 
-/// Undoes the last rewrite from anywhere: its app comes back to the front and gets Ctrl+Z.
+/// Undoes the last rewrite from anywhere: its app comes back to the front and gets Ctrl+Z. If
+/// something was typed there since, Ctrl+Z would undo that instead, so the original text goes to
+/// the clipboard for Ctrl+V.
 unsafe fn undo_last() {
     let Some(last) = LAST.lock().unwrap().take().filter(|l| IsWindow(l.target) != 0) else {
         log("undo: nothing to undo");
         return dot_show(Dot::Error);
     };
     if GetForegroundWindow() != last.target { force_foreground(last.target); wait(80); }
-    if !wait_keys_up() { return dot_show(Dot::Cancel); }
-    send_chord(UNDO_KEY);
+    if !wait_keys_up() || GetForegroundWindow() != last.target { return dot_show(Dot::Cancel); }
+    if PASTED_IN.swap(0, Ordering::SeqCst) != last.target as isize {
+        let main = with(|a| a.main);
+        return dot_show(if clipboard_set_text(main, &last.original) { Dot::Parked } else { Dot::Error });
+    }
+    send_chord(UNDO_KEY as u16);
     dot_show(Dot::Done);
 }
 
@@ -310,14 +325,18 @@ unsafe fn start_job(p: bar::Pending, mode: usize) {
     let (app, content) = (p.app.clone(), p.core.clone());
     let id = begin_job(p, mode);
     std::thread::spawn(move || {
-        let r = stream_reply(PROMPTS[mode], &app, &[serde_json::json!({"role": "user", "content": content})], |_| {});
-        if let Err(e) = &r { log(e); }
-        *RESULT.lock().unwrap() = Some((id, r));
-        PostMessageW(MAIN.load(Ordering::SeqCst) as HWND, WM_APP_RESULT, 0, 0);
+        let r = stream_reply(PROMPTS[mode], &app, &[serde_json::json!({"role": "user", "content": content})],
+            |_| ACTIVE_JOB.load(Ordering::SeqCst) == id);
+        post_result(id, r);
     });
 }
 
-/// Registers the job and shows the working chip; its result arrives later through RESULT.
+unsafe fn post_result(id: u64, r: Result<String, String>) {
+    if let Err(e) = &r { log(e); }
+    PostMessageW(MAIN.load(Ordering::SeqCst) as HWND, WM_APP_RESULT, id as usize, Box::into_raw(Box::new(r)) as isize);
+}
+
+/// Registers the job and shows the working chip; its result arrives later as WM_APP_RESULT.
 unsafe fn begin_job(p: bar::Pending, mode: usize) -> u64 {
     let bar::Pending { target, text, lead, trail, .. } = p;
     let id = with(|a| {
@@ -325,8 +344,7 @@ unsafe fn begin_job(p: bar::Pending, mode: usize) -> u64 {
         a.job = Some(Job { id: a.next_id, target, original: text, lead, trail, result: None });
         a.next_id
     });
-    CANCELLED.store(false, Ordering::SeqCst);
-    JOB_ACTIVE.store(true, Ordering::SeqCst);
+    ACTIVE_JOB.store(id, Ordering::SeqCst);
     WORK_MODE.store(mode, Ordering::SeqCst);
     dot_show(Dot::Working);
     id
@@ -355,15 +373,34 @@ unsafe fn wait_keys_up() -> bool {
     true
 }
 
-/// Copies the current selection through the clipboard and puts the user's clipboard back.
-/// None when nothing is selected (the app ignored Ctrl+C) or the user keeps keys held.
-/// Copies the selection with a synthetic Ctrl+C, waiting up to `timeout_ms` for the app to
-/// write the clipboard; None when nothing was copied (usually: nothing selected).
+/// The user's own clipboard, to put back later: what is on it now, or, when our last paste is
+/// still there, what it replaced (true). None when another app keeps the clipboard locked.
+unsafe fn user_clipboard(main: HWND) -> Option<(ClipData, bool)> {
+    let seq = GetClipboardSequenceNumber();
+    if let Some((saved, _)) = with(|a| a.pending_restore.take_if(|p| p.1 == seq)) {
+        KillTimer(main, TIMER_RESTORE);
+        return Some((saved, true));
+    }
+    clipboard_save(main).map(|c| (c, false))
+}
+
+/// The copy shortcut `hwnd` takes: Ctrl+C, but Ctrl+Insert in terminals, where Ctrl+C with
+/// nothing selected would interrupt the running program.
+unsafe fn copy_key(hwnd: HWND) -> u16 {
+    let mut b = [0u16; 64];
+    let n = GetClassNameW(hwnd, b.as_mut_ptr(), b.len() as i32) as usize;
+    let class = String::from_utf16_lossy(&b[..n]);
+    if ["ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS", "mintty", "org.wezfurlong.wezterm"].contains(&class.as_str()) { VK_INSERT } else { b'C' as u16 }
+}
+
+/// Copies the selection with a synthetic copy shortcut, waiting up to `timeout_ms` for the app to
+/// write the clipboard, then puts the user's clipboard back. None when nothing was copied
+/// (usually: nothing selected), keys stay held, or the clipboard is locked.
 unsafe fn copy_selection(main: HWND, timeout_ms: u64) -> Option<String> {
     if !wait_keys_up() { return None; }
-    let saved = clipboard_save(main);
+    let Some((saved, ours)) = user_clipboard(main) else { log("copy: another app holds the clipboard"); return None };
     let seq = GetClipboardSequenceNumber();
-    let sent = send_chord(b'C');
+    let sent = send_chord(copy_key(GetForegroundWindow()));
     // Browsers and Electron apps write the clipboard in several steps: wait until it carries
     // text and has stopped changing for 40 ms, or reading it races the copy.
     let t = Instant::now();
@@ -378,6 +415,7 @@ unsafe fn copy_selection(main: HWND, timeout_ms: u64) -> Option<String> {
     }
     if GetClipboardSequenceNumber() == seq {
         log(&format!("copy: the app copied nothing (no selection?) sent={sent} {}", focus_info()));
+        if ours { clipboard_restore(main, &saved); }
         return None;
     }
     let text = clipboard_text(main);
@@ -386,10 +424,9 @@ unsafe fn copy_selection(main: HWND, timeout_ms: u64) -> Option<String> {
     text
 }
 
-unsafe fn on_result() {
-    let Some((id, result)) = RESULT.lock().unwrap().take() else { return };
+unsafe fn on_result(id: u64, result: Result<String, String>) {
     if !with(|a| a.job.as_ref().is_some_and(|j| j.id == id)) { return; } // cancelled or replaced
-    JOB_ACTIVE.store(false, Ordering::SeqCst);
+    ACTIVE_JOB.store(0, Ordering::SeqCst);
     match result {
         Err(e) => {
             with(|a| a.job = None);
@@ -397,7 +434,7 @@ unsafe fn on_result() {
             dot_show(Dot::Error);
         }
         Ok(t) => {
-            with(|a| a.job.as_mut().unwrap().result = Some(t));
+            with(|a| a.job.as_mut().unwrap().result = Some((t, Instant::now())));
             set_tip("");
             // In another window now: wait there quietly, paste when the user comes back.
             if !deliver() { dot_show(Dot::Cancel); }
@@ -411,17 +448,22 @@ unsafe fn on_result() {
 /// still in the background.
 unsafe fn deliver() -> bool {
     let main = with(|a| a.main);
-    let ready = with(|a| a.job.as_ref().is_some_and(|j| j.result.is_some() && GetForegroundWindow() == j.target));
-    if !ready { return false; }
-    let job = with(|a| a.job.take()).unwrap();
-    let out = rejoin(&job.lead, job.result.as_deref().unwrap(), &job.trail);
+    let job = with(|a| {
+        a.job.take_if(|j| j.result.as_ref().is_some_and(|(_, at)| at.elapsed() > RESULT_TTL));
+        a.job.take_if(|j| j.result.is_some() && GetForegroundWindow() == j.target)
+    });
+    let Some(job) = job else { return false };
+    let out = rejoin(&job.lead, &job.result.as_ref().unwrap().0, &job.trail);
     // With no selection there is nothing to compare: the result goes in at the cursor.
-    let unchanged = job.original.is_empty() || copy_selection(main, 900).is_some_and(|t| same_text(&t, &job.original));
-    let saved = clipboard_save(main);
+    let unchanged = if job.original.is_empty() { wait_keys_up() } else { copy_selection(main, 900).is_some_and(|t| same_text(&t, &job.original)) };
+    // The user switched windows meanwhile: keep the result for when they come back.
+    if GetForegroundWindow() != job.target { with(|a| a.job = Some(job)); return false; }
+    let Some((saved, _)) = user_clipboard(main) else { log("paste: another app holds the clipboard"); dot_show(Dot::Error); return true };
     if !clipboard_set_text(main, &out) { dot_show(Dot::Error); return true; }
     if !unchanged { log("paste: the selection changed meanwhile; result left on the clipboard"); dot_show(Dot::Parked); return true; }
     let seq = GetClipboardSequenceNumber();
-    let _ = send_chord(b'V');
+    send_chord(b'V' as u16);
+    PASTED_IN.store(job.target as isize, Ordering::SeqCst);
     dot_show(Dot::Done);
     *LAST.lock().unwrap() = Some(Last {
         target: job.target, original: job.original.trim().to_string(), result: out.trim().to_string(), at: Instant::now(),
@@ -439,7 +481,7 @@ unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, _: HWND, _: i3
 
 unsafe fn cancel_job() {
     if with(|a| a.job.as_ref().is_some_and(|j| j.result.is_none()) && a.job.take().is_some()) {
-        JOB_ACTIVE.store(false, Ordering::SeqCst);
+        bar::stop_stream();
         dot_show(Dot::Cancel);
     }
 }
@@ -457,11 +499,11 @@ fn rejoin(lead: &str, rewritten: &str, trail: &str) -> String {
     format!("{lead}{}{trail}", rewritten.trim()).replace("\r\n", "\n").replace('\n', "\r\n")
 }
 
-/// One Messages API call, streamed: calls `piece` with each text fragment as it arrives and
-/// returns the whole reply. It goes through WinHTTP, Windows' own HTTPS client (system TLS,
+/// One Messages API call, streamed: calls `piece` with each text fragment as it arrives (false
+/// stops the request) and returns the whole reply. It goes through WinHTTP, Windows' own HTTPS client (system TLS,
 /// certificates and proxy settings), so the app ships no network stack.
 /// `app`: where the text comes from (see app_context), added after the cached prompt; may be empty.
-fn stream_reply(prompt: &str, app: &str, messages: &[serde_json::Value], mut piece: impl FnMut(&str)) -> Result<String, String> {
+fn stream_reply(prompt: &str, app: &str, messages: &[serde_json::Value], mut piece: impl FnMut(&str) -> bool) -> Result<String, String> {
     use windows_sys::Win32::Networking::WinHttp::*;
     struct Handle(*mut std::ffi::c_void);
     impl Drop for Handle { fn drop(&mut self) { unsafe { WinHttpCloseHandle(self.0); } } }
@@ -513,7 +555,7 @@ fn stream_reply(prompt: &str, app: &str, messages: &[serde_json::Value], mut pie
                     Some("content_block_delta") if v["delta"]["type"] == "text_delta" => {
                         let s = v["delta"]["text"].as_str().unwrap_or("");
                         out.push_str(s);
-                        piece(s);
+                        if !piece(s) { return Err("cancelled".into()); }
                     }
                     Some("message_delta") => stop = v["delta"]["stop_reason"].as_str().map(str::to_string),
                     Some("error") => return Err(v["error"]["message"].as_str().unwrap_or("stream error").to_string()),
@@ -523,7 +565,7 @@ fn stream_reply(prompt: &str, app: &str, messages: &[serde_json::Value], mut pie
         }
         if status == 200 {
             if stop.as_deref() != Some("end_turn") { return Err(format!("stopped: {}", stop.as_deref().unwrap_or("?"))); }
-            let out = strip_reminders(&out);
+            let out = strip_reminders(&out, &body);
             return if out.trim().is_empty() { Err("empty answer".into()) } else { Ok(out) };
         }
         status
@@ -533,43 +575,61 @@ fn stream_reply(prompt: &str, app: &str, messages: &[serde_json::Value], mut pie
 
 /// Removes `<something_reminder>...</something_reminder>` blocks. The API sometimes appends such
 /// an automated note to the user turn, and the model may copy it into the rewrite; it must never
-/// be pasted. The prompt also says to ignore it; this is the guarantee.
-fn strip_reminders(text: &str) -> String {
-    let mut out = text.to_string();
-    while let Some(end_name) = out.find("reminder>") {
-        let Some(open) = out[..end_name].rfind('<') else { break };
-        let tag = out[open + 1..end_name + "reminder".len()].trim_start_matches('/').to_string();
-        let close = format!("</{tag}>");
-        let end = out[open..].find(&close).map_or(out.len(), |i| open + i + close.len());
-        out.replace_range(open..end, "");
+/// be pasted. A tag that is in the `sent` request is the user's own text and stays. The prompt
+/// also says to ignore the note; this is the guarantee.
+fn strip_reminders(text: &str, sent: &str) -> String {
+    let (mut out, mut from) = (text.to_string(), 0);
+    while let Some(i) = out[from..].find("_reminder>") {
+        let end = from + i + "_reminder".len();
+        from = end;
+        let Some(open) = out[..end].rfind('<') else { continue };
+        let name = &out[open + 1..end];
+        if !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') || sent.contains(&format!("<{name}>")) { continue; }
+        let close = format!("</{name}>");
+        let stop = out[open..].find(&close).map_or(out.len(), |i| open + i + close.len());
+        out.replace_range(open..stop, "");
+        from = open;
     }
     out.trim_end().to_string()
 }
 
-// Win+Ctrl pressed together and released with no other key arms the leader; the next key picks
-// the action (P, C or Z) and is swallowed. Esc while Claude is still working cancels the job. Our own injected keys are ignored. (Not Win+Alt: in many apps a
+// Win+Ctrl arms the leader when the first of the two comes up, if no other key was pressed while
+// both were down; the next key picks the action (P, C or Z) and is swallowed. Keys pressed before
+// the second modifier don't matter, so Ctrl+C rolls into it with Ctrl still held. Esc while Claude
+// is still working cancels the job. Our own injected keys are ignored. (Not Win+Alt: in many apps a
 // released Alt focuses the menu bar, which then swallows our Ctrl+C. Ctrl has no such effect,
 // and pressing it while Win is down already keeps Start from opening.)
 #[derive(Default)]
-struct Chord { win: bool, ctrl: bool, armed: bool, spoiled: bool }
+struct Chord { win: bool, ctrl: bool, armed: bool }
+
+fn is_win(vk: u16) -> bool { matches!(vk, VK_LWIN | VK_RWIN) }
+fn is_ctrl(vk: u16) -> bool { matches!(vk, VK_CONTROL | VK_LCONTROL | VK_RCONTROL) }
 
 impl Chord {
-    /// Feeds one physical key event; true when the shortcut fires.
-    fn key(&mut self, vk: u16, down: bool) -> bool {
-        let is_win = vk == VK_LWIN || vk == VK_RWIN;
-        let is_ctrl = matches!(vk, VK_CONTROL | VK_LCONTROL | VK_RCONTROL);
-        let mut fire = false;
-        if down {
-            if is_win { self.win = true } else if is_ctrl { self.ctrl = true } else if self.win || self.ctrl { self.spoiled = true }
-            if self.win && self.ctrl { self.armed = true }
-        } else if is_win || is_ctrl {
-            fire = self.armed && !self.spoiled;
-            if fire { self.spoiled = true }
-            if is_win { self.win = false } else { self.ctrl = false }
-            if !self.win && !self.ctrl { *self = Chord::default() }
+    /// Feeds one physical key event; true when the shortcut fires. `other_held`: whether the other
+    /// modifier is really down. Windows hides key-ups from us on the lock screen and in elevated
+    /// windows, so our own record can be stale.
+    fn key(&mut self, vk: u16, down: bool, other_held: bool) -> bool {
+        let (this, other) = if is_win(vk) { (&mut self.win, &mut self.ctrl) } else if is_ctrl(vk) { (&mut self.ctrl, &mut self.win) } else {
+            if down { self.armed = false }
+            return false;
+        };
+        if !down {
+            *this = false;
+            return std::mem::take(&mut self.armed);
         }
-        fire
+        *other &= other_held;
+        let repeat = std::mem::replace(this, true);
+        if !*other { self.armed = false } else if !repeat { self.armed = true }
+        false
     }
+}
+
+/// Whether a key can change text in the app: undo then can't assume our paste was the last edit.
+fn edits_text(vk: u16, ctrl: bool) -> bool {
+    let quiet = matches!(vk, VK_LWIN | VK_RWIN | VK_CONTROL | VK_LCONTROL | VK_RCONTROL | VK_SHIFT | VK_LSHIFT | VK_RSHIFT
+        | VK_MENU | VK_LMENU | VK_RMENU | VK_CAPITAL | VK_ESCAPE | VK_PRIOR | VK_NEXT | VK_END | VK_HOME | VK_LEFT | VK_UP | VK_RIGHT | VK_DOWN);
+    !quiet && !(ctrl && (vk == b'C' as u16 || vk == b'A' as u16))
 }
 
 thread_local! {
@@ -598,7 +658,7 @@ fn leader_key(vk: u16) -> Leader {
 }
 
 fn user_input() {
-    if JOB_ACTIVE.load(Ordering::SeqCst) && !CANCELLED.swap(true, Ordering::SeqCst) {
+    if ACTIVE_JOB.swap(0, Ordering::SeqCst) != 0 {
         unsafe { PostMessageW(MAIN.load(Ordering::SeqCst) as HWND, WM_APP_CANCEL, 0, 0); }
     }
 }
@@ -629,7 +689,12 @@ unsafe extern "system" fn kb_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
             }
         }
         if down && k.vkCode == VK_ESCAPE as u32 { user_input() }
-        if CHORD.with(|c| c.borrow_mut().key(k.vkCode as u16, down)) {
+        let vk = k.vkCode as u16;
+        let held = |keys: &[u16]| keys.iter().any(|&k| GetAsyncKeyState(k as i32) < 0);
+        let target = PASTED_IN.load(Ordering::SeqCst);
+        if down && target != 0 && edits_text(vk, held(&[VK_CONTROL])) && GetForegroundWindow() as isize == target { PASTED_IN.store(0, Ordering::SeqCst); }
+        let other_held = if is_win(vk) { held(&[VK_CONTROL]) } else { held(&[VK_LWIN, VK_RWIN]) };
+        if CHORD.with(|c| c.borrow_mut().key(vk, down, other_held)) {
             *ARMED_AT.lock().unwrap() = Some(Instant::now());
             PostMessageW(main, WM_APP_ARMED, 0, 0);
         }
@@ -642,7 +707,7 @@ unsafe fn send_keys(keys: &[(u16, bool)]) -> u32 {
         let mut i: INPUT = zeroed();
         i.r#type = INPUT_KEYBOARD;
         i.Anonymous.ki.wVk = vk;
-        i.Anonymous.ki.dwFlags = if up { KEYEVENTF_KEYUP } else { 0 };
+        i.Anonymous.ki.dwFlags = if up { KEYEVENTF_KEYUP } else { 0 } | if vk == VK_INSERT { KEYEVENTF_EXTENDEDKEY } else { 0 };
         i
     }).collect();
     SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32)
@@ -666,8 +731,8 @@ unsafe fn focus_info() -> String {
         class(gi.hwndFocus), gi.flags, !gi.hwndMenuOwner.is_null())
 }
 
-unsafe fn send_chord(key: u8) -> u32 {
-    send_keys(&[(VK_CONTROL, false), (key as u16, false), (key as u16, true), (VK_CONTROL, true)])
+unsafe fn send_chord(key: u16) -> u32 {
+    send_keys(&[(VK_CONTROL, false), (key, false), (key, true), (VK_CONTROL, true)])
 }
 
 // ---------------------------------------------------------------- clipboard
@@ -680,11 +745,14 @@ unsafe fn open_clipboard(hwnd: HWND) -> bool {
     false
 }
 
-// Copies every memory-backed format. GDI-handle formats are skipped; Windows rebuilds
+/// The clipboard's contents: each format with its bytes.
+type ClipData = Vec<(u32, Vec<u8>)>;
+
+// None when another app keeps the clipboard locked. Copies every memory-backed format. GDI-handle formats are skipped; Windows rebuilds
 // bitmaps from CF_DIB when the clipboard is restored.
-unsafe fn clipboard_save(hwnd: HWND) -> Vec<(u32, Vec<u8>)> {
+unsafe fn clipboard_save(hwnd: HWND) -> Option<ClipData> {
     let mut out = Vec::new();
-    if !open_clipboard(hwnd) { return out; }
+    if !open_clipboard(hwnd) { return None; }
     let mut fmt = 0;
     loop {
         fmt = EnumClipboardFormats(fmt);
@@ -698,7 +766,7 @@ unsafe fn clipboard_save(hwnd: HWND) -> Vec<(u32, Vec<u8>)> {
         GlobalUnlock(h);
     }
     CloseClipboard();
-    out
+    Some(out)
 }
 
 unsafe fn put(fmt: u32, data: &[u8]) {
@@ -1151,10 +1219,14 @@ mod tests {
 
     #[test]
     fn reminder_stripped() {
-        assert_eq!(strip_reminders("Fixed text.\n<ip_reminder>\nnote\n</ip_reminder>"), "Fixed text.");
-        assert_eq!(strip_reminders("a <x_reminder>n</x_reminder> b"), "a  b");
-        assert_eq!(strip_reminders("no tags < here"), "no tags < here");
-        assert_eq!(strip_reminders("cut <ip_reminder> unterminated"), "cut");
+        let strip = |t| strip_reminders(t, "the request");
+        assert_eq!(strip("Fixed text.\n<ip_reminder>\nnote\n</ip_reminder>"), "Fixed text.");
+        assert_eq!(strip("a <x_reminder>n</x_reminder> b"), "a  b");
+        assert_eq!(strip("cut <ip_reminder> unterminated"), "cut");
+        assert_eq!(strip("set_reminder> then <ip_reminder>note</ip_reminder>"), "set_reminder> then");
+        // The user's own text is never cut.
+        for t in ["no tags < here", "Render a <reminder> badge, then a page", "if n < 5, print 'set_reminder>' and go on"] { assert_eq!(strip(t), t); }
+        assert_eq!(strip_reminders("show <my_reminder> here", "add <my_reminder>"), "show <my_reminder> here");
     }
 
     #[test]
@@ -1169,13 +1241,37 @@ mod tests {
 
     #[test]
     fn win_ctrl_chord() {
+        const W: u16 = VK_LWIN;
+        const C: u16 = VK_LCONTROL;
+        const X: u16 = b'C' as u16;
+        // Fires for a series of (key, down); the other modifier is held as the series says.
+        let run = |ev: &[(u16, bool)]| {
+            let (mut c, mut held) = (Chord::default(), std::collections::HashSet::new());
+            ev.iter().filter(|&&(k, d)| {
+                let fired = c.key(k, d, held.contains(&if k == W { C } else { W }));
+                if d { held.insert(k); } else { held.remove(&k); }
+                fired
+            }).count()
+        };
+        assert_eq!(run(&[(W, true), (C, true), (C, false), (W, false)]), 1);
+        assert_eq!(run(&[(C, true), (W, true), (W, false), (C, false)]), 1);
+        assert_eq!(run(&[(W, true), (C, true), (X, true), (X, false), (C, false), (W, false)]), 0); // Win+Ctrl+key
+        assert_eq!(run(&[(W, true), (W, false), (C, true), (C, false)]), 0);
+        assert_eq!(run(&[(W, true), (C, true), (C, true), (C, false), (W, false)]), 1); // auto-repeat
+        // Ctrl+C, Ctrl still held, then Win; and once more without letting go of Ctrl.
+        assert_eq!(run(&[(C, true), (X, true), (X, false), (W, true), (W, false), (C, false)]), 1);
+        assert_eq!(run(&[(C, true), (X, true), (X, false), (W, true), (W, false), (W, true), (W, false), (C, false)]), 2);
+        // Win's key-up was hidden from us (lock screen): a plain Ctrl does nothing.
         let mut c = Chord::default();
-        let run = |c: &mut Chord, ev: &[(u16, bool)]| ev.iter().map(|&(k, d)| c.key(k, d)).filter(|&f| f).count();
-        assert_eq!(run(&mut c, &[(VK_LWIN, true), (VK_LCONTROL, true), (VK_LCONTROL, false), (VK_LWIN, false)]), 1);
-        assert_eq!(run(&mut c, &[(VK_LCONTROL, true), (VK_LWIN, true), (VK_LWIN, false), (VK_LCONTROL, false)]), 1);
-        assert_eq!(run(&mut c, &[(VK_LWIN, true), (VK_LCONTROL, true), (b'D' as u16, true), (b'D' as u16, false), (VK_LCONTROL, false), (VK_LWIN, false)]), 0);
-        assert_eq!(run(&mut c, &[(VK_LWIN, true), (VK_LWIN, false), (VK_LCONTROL, true), (VK_LCONTROL, false)]), 0);
-        assert_eq!(run(&mut c, &[(VK_LWIN, true), (VK_LCONTROL, true), (VK_LCONTROL, true), (VK_LCONTROL, false), (VK_LWIN, false)]), 1); // auto-repeat
+        c.key(W, true, false);
+        c.key(C, true, false);
+        assert!(!c.key(C, false, false));
+    }
+
+    #[test]
+    fn typing_blocks_undo() {
+        assert!(edits_text(b'A' as u16, false) && edits_text(VK_RETURN, false) && edits_text(b'Z' as u16, true));
+        assert!(!edits_text(b'C' as u16, true) && !edits_text(VK_LEFT, false) && !edits_text(VK_LWIN, false));
     }
 
     // Live API call: `cargo test -- --ignored` (needs REFINE_ANTHROPIC_KEY).
@@ -1185,7 +1281,7 @@ mod tests {
         let key = std::env::var(KEY_VAR).ok().or_else(|| reg_string("Environment", KEY_VAR)).unwrap();
         let _ = KEY.set(key);
         let text = "can you check why its slow, i think its the thing that runs every frame";
-        let out = stream_reply(PROMPTS[0], "", &[serde_json::json!({"role": "user", "content": text})], |_| {}).unwrap();
+        let out = stream_reply(PROMPTS[0], "", &[serde_json::json!({"role": "user", "content": text})], |_| true).unwrap();
         println!("{out}");
         assert!(!out.trim().is_empty());
     }

@@ -39,6 +39,9 @@ const EM_GETLINECOUNT: u32 = 0x00BA;
 const EM_SETMARGINS: u32 = 0x00D3;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
+// The stream whose reply is still wanted (0 = none); any other stops at its next fragment.
+static LIVE_STREAM: AtomicU64 = AtomicU64::new(0);
+
 thread_local! {
     static NEXT_STREAM: Cell<u64> = const { Cell::new(1) };
     // A reply Claude decided to apply after the bar already closed: (stream, job id).
@@ -81,6 +84,8 @@ struct Colors { bg: u32, text: u32, muted: u32, border: u32, answer: u32, rule: 
 thread_local! { static BAR: RefCell<Option<Bar>> = const { RefCell::new(None) }; }
 
 fn bar<R>(f: impl FnOnce(&mut Bar) -> R) -> Option<R> { BAR.with(|b| b.borrow_mut().as_mut().map(f)) }
+
+pub fn stop_stream() { LIVE_STREAM.store(0, Ordering::SeqCst); }
 
 pub fn is_open() -> bool { BAR.with(|b| b.borrow().is_some()) }
 
@@ -131,7 +136,6 @@ pub unsafe fn open(pending: Pending, demo: Option<&str>) {
     let (line_h, answer_lh) = (height_of(font), height_of(answer_font));
     let chip_font = CreateFontW(-(12.0 * scale).round() as i32, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
     let (pad_x, pad_y, glyph_w) = ((PAD_X * scale) as i32, (PAD_Y * scale) as i32, (GLYPH * scale) as i32);
-    let width = (WIDTH * scale) as i32;
     let height = 2 * pad_y + line_h;
 
     // The dots stay where the chip's are: the chip sits below-right of the pointer (as drawn by
@@ -143,6 +147,7 @@ pub unsafe fn open(pending: Pending, demo: Option<&str>) {
     mi.cbSize = size_of::<MONITORINFO>() as u32;
     GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut mi);
     let wa = mi.rcWork;
+    let width = ((WIDTH * scale) as i32).min(wa.right - wa.left - 16);
     let chip = if demo.is_some() {
         (((wa.left + wa.right) / 2 - width / 3) as f32, ((wa.top + wa.bottom) / 2) as f32)
     } else {
@@ -239,7 +244,7 @@ pub unsafe fn open(pending: Pending, demo: Option<&str>) {
         place(0.0);
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         bar(|b| b.morphing = true);
-        morph(true);
+        morph(hwnd, true);
         bar(|b| { b.morphing = false; b.stream = 1; });
         delta(1, "@answer\nYes, a little: three hedges in a row blur your position. Say when, and keep one caveat.".into());
         return;
@@ -249,9 +254,9 @@ pub unsafe fn open(pending: Pending, demo: Option<&str>) {
     }
     dot_hide(); // the bar now stands where the chip was, drawn the same
     bar(|b| b.morphing = true);
-    morph(true);
-    bar(|b| b.morphing = false);
-    match resumed_answer {
+    if !morph(hwnd, true) { return; } // closed while it was opening
+    let untouched = bar(|b| { b.morphing = false; b.stream == 0 && !b.history.is_empty() }) == Some(true);
+    match resumed_answer.filter(|_| untouched) {
         Some(a) if !a.is_empty() => show_answer(answer, &a),
         _ => settle(), // anything typed during the morph
     }
@@ -340,12 +345,16 @@ pub unsafe fn chip(i: usize) {
         Chip::New => {
             let Some((answer, edit)) = bar(|b| {
                 b.history.clear();
+                b.out.clear();
+                (b.stream, b.apply, b.failed) = (0, None, false); // a reply still coming is dropped
                 b.chips.retain(|c| c.0 != Chip::New);
                 b.hover = None;
                 b.answer_lines = 0;
                 b.placeholder = if b.pending.as_ref().is_some_and(|p| p.core.is_empty()) { "What should Claude write?" } else { "Describe the change" };
                 (b.answer, b.edit)
             }) else { return };
+            stop_stream();
+            spin(false);
             SetWindowTextW(answer, w("").as_ptr());
             if let Some(hwnd) = bar(|b| b.hwnd) { InvalidateRect(hwnd, null(), 0); }
             InvalidateRect(edit, null(), 1);
@@ -419,19 +428,21 @@ fn move_by(dx: i32, dy: i32) {
 
 /// Morphs the chip into the bar (ease-out, MORPH_IN) or the bar back into the chip (ease-in-out,
 /// MORPH_OUT), one step per DWM frame, pumping messages so typing during the morph is not lost.
-unsafe fn morph(opening: bool) {
+/// False when those messages closed the bar.
+unsafe fn morph(hwnd: HWND, opening: bool) -> bool {
     let dur = if opening { MORPH_IN } else { MORPH_OUT };
     let t0 = Instant::now();
     loop {
         let p = (t0.elapsed().as_secs_f32() / dur).min(1.0);
         place(if opening { ease(p) } else { 1.0 - ease_in_out(p) });
-        if p >= 1.0 { break; }
+        if p >= 1.0 { return true; }
         let mut msg: MSG = zeroed();
         while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
-            if msg.message == WM_QUIT { PostQuitMessage(msg.wParam as i32); return; }
+            if msg.message == WM_QUIT { PostQuitMessage(msg.wParam as i32); return false; }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        if bar(|b| b.hwnd == hwnd && !(opening && b.closing)) != Some(true) { return false; }
         if DwmFlush() != 0 { std::thread::sleep(Duration::from_millis(8)); }
     }
 }
@@ -442,15 +453,16 @@ unsafe fn morph(opening: bool) {
 unsafe fn close(job: bool) -> Option<(Pending, Option<Result<String, String>>)> {
     let hwnd = bar(|b| { let first = !b.closing; b.closing = true; first.then_some(b.hwnd) })??;
     bar(|b| b.morphing = true);
-    morph(false);
+    morph(hwnd, false);
     *PIN.lock().unwrap() = bar(|b| b.chip);
     dot_show(Dot::Ready);
     if !job { dot_show(Dot::Cancel); }
     let mut b = BAR.with(|b| b.borrow_mut().take())?;
-    // Keep the conversation for a moment, ending on Claude's last word: a reply cut off by the
-    // close is dropped with its question; an applied edit is recorded as Claude's turn.
-    if b.history.last().is_some_and(|m| m["role"] == "user") {
-        if b.out.is_empty() { b.history.pop(); } else { b.history.push(serde_json::json!({"role": "assistant", "content": b.out})); }
+    // Keep the conversation for a moment. A reply cut off by the close is dropped with its
+    // question; an edit still arriving is added by finish_apply once it is whole.
+    if !job {
+        stop_stream();
+        if b.history.last().is_some_and(|m| m["role"] == "user") { b.history.pop(); }
     }
     if !b.history.is_empty() {
         let len = GetWindowTextLengthW(b.answer);
@@ -499,6 +511,7 @@ unsafe fn send_text(message: &str, mode: &str) -> bool {
     history.push(serde_json::json!({"role": "user", "content": content}));
 
     let stream = NEXT_STREAM.with(|n| { let s = n.get(); n.set(s + 1); s });
+    LIVE_STREAM.store(stream, Ordering::SeqCst);
     bar(|b| {
         (b.history, b.stream, b.apply, b.failed, b.finished) = (history.clone(), stream, None, false, None);
         b.out.clear();
@@ -513,6 +526,7 @@ unsafe fn send_text(message: &str, mode: &str) -> bool {
         let main = MAIN.load(Ordering::SeqCst) as HWND;
         let r = stream_reply(PROMPTS[CUSTOM], &app, &history, |piece| {
             PostMessageW(main, WM_APP_BAR_DELTA, stream as usize, Box::into_raw(Box::new(piece.to_string())) as isize);
+            LIVE_STREAM.load(Ordering::SeqCst) == stream
         });
         if let Err(e) = &r { log(e); }
         PostMessageW(main, WM_APP_BAR_END, stream as usize, Box::into_raw(Box::new(r)) as isize);
@@ -599,9 +613,15 @@ fn edit_text(r: Result<String, String>) -> Result<String, String> {
 }
 
 fn finish_apply(id: u64, r: Result<String, String>) {
-    let r = edit_text(r);
-    *RESULT.lock().unwrap() = Some((id, r));
-    unsafe { PostMessageW(MAIN.load(Ordering::SeqCst) as HWND, WM_APP_RESULT, 0, 0); }
+    LAST_CHAT.with(|c| if let Some((history, ..)) = c.borrow_mut().as_mut() {
+        if history.last().is_some_and(|m| m["role"] == "user") {
+            match &r {
+                Ok(full) => history.push(serde_json::json!({"role": "assistant", "content": full})),
+                Err(_) => { history.pop(); }
+            }
+        }
+    });
+    unsafe { post_result(id, edit_text(r)); }
 }
 
 /// The reply is complete (or failed).
