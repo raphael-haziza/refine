@@ -16,7 +16,7 @@ Select your text, press <kbd>Win</kbd> + <kbd>Ctrl</kbd>, then <kbd>P</kbd> to s
 
 ## Same request, same language, better words
 
-<img src="docs/examples.png" alt="Three rough prompts, in English, French and Spanish, each above the version Refine pastes. The first goes from 'the script crash with KeyError: user_id at line 42 of sync_users.py when the csv has a empty row, fix it but dont change the output format' to 'the script crashes with KeyError: user_id at line 42 of sync_users.py when the CSV contains an empty row; fix it, but don't change the output format'.">
+<img src="docs/examples.png" alt="Three messy prompts, in English, French and Spanish, each above the version Refine pastes. The first goes from 'can u do like a thing where it saves by itself every few min cuz i lost everything twice already, and show somewhere that its saved' to 'can you add an autosave that runs every few minutes, cuz I've already lost everything twice? and display an indicator somewhere confirming that it's saved'.">
 
 When a prompt never says what to act on, Refine looks for the answer in the text visible in that window. If it is not
 clear there, the dots ask you one short question. Press <kbd>Enter</kbd> alone to skip it.
