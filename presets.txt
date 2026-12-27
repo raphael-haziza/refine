@@ -1,0 +1,6 @@
+# Win+Ctrl, then the letter, runs the instruction on the selected text. They also show as
+# buttons in the Win+Ctrl, C bar. One per line: letter | label | instruction
+S | Shorter | Make it shorter; keep everything that matters.
+B | Bullets | Turn it into concise bullet points.
+F | Formal | Make it more formal and polished.
+A | Reply | Write a short, friendly reply to this message.
