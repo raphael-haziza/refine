@@ -1,7 +1,7 @@
-// Refine: select text anywhere, press Win+Ctrl, then P (refine into precise English), T
-// (translate French <-> English), R (rewrite in the same language) or C (type your own instruction in
-// a small bar), and the selection is replaced in place by Claude's result. The
-// rest of the UI is a four-dot indicator by the pointer while it works, and a tray icon.
+// Refine: select a prompt anywhere, press Win+Ctrl, then P (refine it into precise English) or C
+// (type your own instruction in a small bar), and the selection is replaced in place by Claude's
+// result; Z undoes it. The rest of the UI is a four-dot indicator by the pointer while it works, and a
+// tray icon.
 #![windows_subsystem = "windows"]
 
 mod bar;
@@ -33,18 +33,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 // 3 s long) and scored as well on the prompt eval. Its brief thinking counts toward max_tokens.
 const MODEL: &str = "claude-opus-5-5";
 // One system prompt per mode, picked by the key pressed after Win+Ctrl (see Leader).
-const PROMPTS: [&str; 4] = [
+const PROMPTS: [&str; 2] = [
     include_str!("system_prompt.txt"), // P: refine into precise English, shaped as a good prompt
-    include_str!("translate.txt"),     // T: French <-> English, same tone
-    include_str!("rewrite.txt"),       // R: same language, corrected and better constructed
     include_str!("custom.txt"),        // C: the owner's own instruction, typed in the bar
 ];
-const CUSTOM: usize = 3;
-const MODE_KEYS: [u8; 4] = [b'P', b'T', b'R', b'C']; // index = PROMPTS index
-// Leader actions past the modes: Z undoes the last rewrite, PRESET + i runs preset i.
-const UNDO: usize = 4;
+const CUSTOM: usize = 1;
+const MODE_KEYS: [u8; 2] = [b'P', b'C']; // index = PROMPTS index
+// Leader action past the modes: Z undoes the last rewrite.
+const UNDO: usize = 2;
 const UNDO_KEY: u8 = b'Z';
-const PRESET: usize = 16;
 const LEADER_TIMEOUT: Duration = Duration::from_secs(2);
 const KEY_VAR: &str = "REFINE_ANTHROPIC_KEY";
 const MAX_CHARS: usize = 20_000;
@@ -66,7 +63,6 @@ const CF_UNICODETEXT: u32 = 13;
 const CMD_PAUSE: usize = 1;
 const CMD_AUTOSTART: usize = 2;
 const CMD_QUIT: usize = 3;
-const CMD_PRESETS: usize = 4;
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
 static MAIN: AtomicIsize = AtomicIsize::new(0);
@@ -88,12 +84,9 @@ static WORK_MODE: AtomicUsize = AtomicUsize::new(0);
 // instruction bar folds back into it, so the chip stays where the bar was; cleared once the
 // indicator hides.
 static PIN: Mutex<Option<(f32, f32)>> = Mutex::new(None);
-// Instructions saved under a letter (presets.txt next to the exe), read by the keyboard hook.
-static PRESETS: Mutex<Vec<Preset>> = Mutex::new(Vec::new());
 // The last rewrite pasted into an app: for Undo and Explain.
 static LAST: Mutex<Option<Last>> = Mutex::new(None);
 
-struct Preset { key: u8, label: String, instruction: String }
 struct Last { target: HWND, original: String, result: String, at: Instant }
 unsafe impl Send for Last {}
 
@@ -148,7 +141,6 @@ fn main() {
         };
         let _ = KEY.set(key);
         allow_dark_menus();
-        load_presets();
 
         let hinst = GetModuleHandleW(null());
         let main_cls = w("RefineMain");
@@ -202,7 +194,6 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_APP_TRIGGER => on_hotkey(wp),
         WM_APP_BAR_CHIP => bar::chip(wp),
         WM_APP_ARMED => {
-            load_presets();
             let busy = bar::is_open() || with(|a| a.paused || a.job.as_ref().is_some_and(|j| j.result.is_none()));
             if busy { *ARMED_AT.lock().unwrap() = None; } else {
                 *PIN.lock().unwrap() = None;
@@ -241,14 +232,13 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 
 // ---------------------------------------------------------------- the job
 
-/// `action`: a mode (P/T/R/C), UNDO, or PRESET + the preset's index.
+/// `action`: a mode (P/C) or UNDO.
 unsafe fn on_hotkey(action: usize) {
-    let mode = if action >= PRESET { CUSTOM } else { action };
     KillTimer(with(|a| a.main), TIMER_LEADER);
     // A finished result still waiting for its window is dropped in favour of the new request.
     let (main, busy) = with(|a| (a.main, a.paused || a.job.as_ref().is_some_and(|j| j.result.is_none())));
     // The waiting chip is up: every way out of here must end it, or it stays on screen.
-    if bar::is_open() && mode == CUSTOM { dot_hide(); return bar::focus(); }
+    if bar::is_open() && action == CUSTOM { dot_hide(); return bar::focus(); }
     if busy || bar::is_open() { return dot_show(Dot::Cancel); }
     if action == UNDO { return undo_last(); }
     let target = GetForegroundWindow();
@@ -271,12 +261,7 @@ unsafe fn on_hotkey(action: usize) {
         dot_show(Dot::Cancel);
         return bar::open(p, None);
     }
-    // A preset is a saved instruction for the bar's prompt, applied without opening the bar.
-    let content = (action >= PRESET).then(|| {
-        let instruction = PRESETS.lock().unwrap().get(action - PRESET).map(|p| p.instruction.clone()).unwrap_or_default();
-        format!("<text>\n{}\n</text>\n\n<mode>apply</mode>\n<message>\n{instruction}\n</message>", p.core)
-    });
-    start_job(p, mode, content);
+    start_job(p, action);
 }
 
 /// Undoes the last rewrite from anywhere: its app comes back to the front and gets Ctrl+Z.
@@ -321,52 +306,11 @@ unsafe fn app_context(hwnd: HWND) -> String {
     format!("{exe} (window: \"{title}\")")
 }
 
-/// Documents\refine\presets.txt: `letter | label | instruction` per line; written with a few
-/// starters the first time. Read again each time Win+Ctrl is pressed, so edits apply at once.
-fn presets_path() -> std::path::PathBuf {
-    std::path::Path::new(&std::env::var("USERPROFILE").unwrap_or_default()).join(r"Documents\refine\presets.txt")
-}
-
-fn load_presets() {
-    let path = presets_path();
-    if !path.exists() {
-        let _ = path.parent().map(std::fs::create_dir_all);
-        let _ = std::fs::write(&path, "# Win+Ctrl, then the letter, runs the instruction on the selected text. They also show as\n\
-            # buttons in the Win+Ctrl, C bar. One per line: letter | label | instruction\n\
-            S | Shorter | Make it shorter; keep everything that matters.\n\
-            B | Bullets | Turn it into concise bullet points.\n\
-            F | Formal | Make it more formal and polished.\n\
-            A | Reply | Write a short, friendly reply to this message.\n");
-    }
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    *PRESETS.lock().unwrap() = parse_presets(&text);
-}
-
-fn parse_presets(text: &str) -> Vec<Preset> {
-    let mut out: Vec<Preset> = Vec::new();
-    for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-        let mut parts = line.splitn(3, '|').map(str::trim);
-        let (Some(k), Some(label), Some(instruction)) = (parts.next(), parts.next(), parts.next()) else { continue };
-        let key = k.bytes().next().unwrap_or(0).to_ascii_uppercase();
-        let taken = MODE_KEYS.contains(&key) || key == UNDO_KEY || out.iter().any(|p| p.key == key);
-        if k.len() != 1 || !key.is_ascii_uppercase() || taken || label.is_empty() || instruction.is_empty() {
-            log(&format!("presets: skipped \"{line}\""));
-            continue;
-        }
-        out.push(Preset { key, label: label.to_string(), instruction: instruction.to_string() });
-    }
-    out
-}
-
-/// `content`: the message to send instead of the bare selection (a preset's instruction); the
-/// reply then carries the bar's answer/apply marker.
-unsafe fn start_job(p: bar::Pending, mode: usize, content: Option<String>) {
-    let (app, marked) = (p.app.clone(), content.is_some());
-    let content = content.unwrap_or_else(|| p.core.clone());
+unsafe fn start_job(p: bar::Pending, mode: usize) {
+    let (app, content) = (p.app.clone(), p.core.clone());
     let id = begin_job(p, mode);
     std::thread::spawn(move || {
         let r = stream_reply(PROMPTS[mode], &app, &[serde_json::json!({"role": "user", "content": content})], |_| {});
-        let r = if marked { bar::edit_text(r) } else { r };
         if let Err(e) = &r { log(e); }
         *RESULT.lock().unwrap() = Some((id, r));
         PostMessageW(MAIN.load(Ordering::SeqCst) as HWND, WM_APP_RESULT, 0, 0);
@@ -603,7 +547,7 @@ fn strip_reminders(text: &str) -> String {
 }
 
 // Win+Ctrl pressed together and released with no other key arms the leader; the next key picks
-// the mode (P, T or R) and is swallowed. Esc while Claude is still working cancels the job. Our own injected keys are ignored. (Not Win+Alt: in many apps a
+// the action (P, C or Z) and is swallowed. Esc while Claude is still working cancels the job. Our own injected keys are ignored. (Not Win+Alt: in many apps a
 // released Alt focuses the menu bar, which then swallows our Ctrl+C. Ctrl has no such effect,
 // and pressing it while Win is down already keeps Start from opening.)
 #[derive(Default)]
@@ -648,8 +592,6 @@ fn leader_key(vk: u16) -> Leader {
         Leader::Mode(m)
     } else if vk == UNDO_KEY as u16 {
         Leader::Mode(UNDO)
-    } else if let Some(i) = PRESETS.lock().unwrap().iter().position(|p| p.key as u16 == vk) {
-        Leader::Mode(PRESET + i)
     } else {
         Leader::Drop
     }
@@ -985,29 +927,8 @@ fn frame(state: Dot, t: f32, from: f32, mode: usize) -> Option<Scene> {
             // Each cycle opens with the mode's own motion while the grid shows, then the yellow beat.
             let u = (t % CYCLE).min(LAP) / LAP;
             match mode {
-                // T: the two columns trade sides, left over the top and right under it, like ⇄.
-                1 => {
-                    let k = ease_in_out(u);
-                    let lift = 0.45 * (PI * k).sin();
-                    for d in &mut sc.dots {
-                        let left = d[0] < 0.0;
-                        d[0] *= 1.0 - 2.0 * k;
-                        d[1] += if left { -lift } else { lift } * DOT_PITCH;
-                        d[3] = 0.35 + 0.65 * (PI * k).sin();
-                    }
-                }
-                // R: the dots come on one by one in reading order, like text being typed, then
-                // dim together.
-                2 => {
-                    for (i, d) in sc.dots.iter_mut().enumerate() {
-                        let at = [0.0, 0.18, 0.54, 0.36][i]; // TL, TR, BR, BL lit in order TL TR BL BR
-                        let on = smooth(at, at + 0.08, u) * (1.0 - smooth(0.82, 1.0, u));
-                        d[2] *= 0.85 + 0.15 * on;
-                        d[3] = 0.25 + 0.75 * on;
-                    }
-                }
                 // Custom: the whole grid turns a quarter, all dots brightening as it turns.
-                3 => {
+                CUSTOM => {
                     let a = ease_in_out(u) * PI / 2.0;
                     let (sn, cs) = a.sin_cos();
                     for d in &mut sc.dots {
@@ -1157,7 +1078,6 @@ unsafe fn tray_menu() {
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     AppendMenuW(menu, MF_STRING | if paused { MF_CHECKED } else { 0 }, CMD_PAUSE, w("Pause").as_ptr());
     AppendMenuW(menu, MF_STRING | if autostart { MF_CHECKED } else { 0 }, CMD_AUTOSTART, w("Start with Windows").as_ptr());
-    AppendMenuW(menu, MF_STRING, CMD_PRESETS, w("Edit presets").as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     AppendMenuW(menu, MF_STRING, CMD_QUIT, w("Quit").as_ptr());
     let mut pt = POINT { x: 0, y: 0 };
@@ -1169,10 +1089,6 @@ unsafe fn tray_menu() {
     match cmd {
         CMD_PAUSE => { with(|a| a.paused = !a.paused); refresh_tray(NIM_MODIFY); }
         CMD_AUTOSTART => set_autostart(!autostart),
-        CMD_PRESETS => {
-            load_presets(); // writes the starter file if it is missing
-            ShellExecuteW(null_mut(), w("open").as_ptr(), w(&presets_path().to_string_lossy()).as_ptr(), null(), null(), SW_SHOWNORMAL);
-        }
         CMD_QUIT => PostQuitMessage(0),
         _ => {}
     }
@@ -1244,12 +1160,11 @@ mod tests {
     #[test]
     fn leader_keys() {
         assert!(matches!(leader_key(b'P' as u16), Leader::Mode(0)));
-        assert!(matches!(leader_key(b'T' as u16), Leader::Mode(1)));
-        assert!(matches!(leader_key(b'R' as u16), Leader::Mode(2)));
         assert!(matches!(leader_key(b'C' as u16), Leader::Mode(CUSTOM)));
         assert!(matches!(leader_key(VK_LCONTROL), Leader::Ignore));
         assert!(matches!(leader_key(VK_ESCAPE), Leader::Cancel));
-        assert!(matches!(leader_key(b'A' as u16), Leader::Drop));
+        assert!(matches!(leader_key(UNDO_KEY as u16), Leader::Mode(UNDO)));
+        assert!(matches!(leader_key(b'T' as u16), Leader::Drop));
     }
 
     #[test]
@@ -1261,13 +1176,6 @@ mod tests {
         assert_eq!(run(&mut c, &[(VK_LWIN, true), (VK_LCONTROL, true), (b'D' as u16, true), (b'D' as u16, false), (VK_LCONTROL, false), (VK_LWIN, false)]), 0);
         assert_eq!(run(&mut c, &[(VK_LWIN, true), (VK_LWIN, false), (VK_LCONTROL, true), (VK_LCONTROL, false)]), 0);
         assert_eq!(run(&mut c, &[(VK_LWIN, true), (VK_LCONTROL, true), (VK_LCONTROL, true), (VK_LCONTROL, false), (VK_LWIN, false)]), 1); // auto-repeat
-    }
-
-    #[test]
-    fn presets() {
-        let p = parse_presets("# comment\nS | Shorter | Make it shorter.\np | Clash | uses a mode key\nZ | Undo | taken\ns | Dup | duplicate\nQQ | Two | two letters\nB | Bullets | Bullet points | with a pipe\n");
-        let got: Vec<_> = p.iter().map(|p| (p.key as char, p.label.as_str(), p.instruction.as_str())).collect();
-        assert_eq!(got, [('S', "Shorter", "Make it shorter."), ('B', "Bullets", "Bullet points | with a pipe")]);
     }
 
     // Live API call: `cargo test -- --ignored` (needs REFINE_ANTHROPIC_KEY).
@@ -1295,7 +1203,7 @@ mod preview {
         let scale = 3.0;
         let size = indicator_size(scale);
         let mut out = Vec::new();
-        let seqs: [(Dot, usize, f32, usize); 6] = [(Dot::Ready, 0, 1.1, 6), (Dot::Working, 0, 0.64, 8), (Dot::Working, 1, 0.64, 8), (Dot::Working, 2, 0.64, 8), (Dot::Done, 0, 0.45, 4), (Dot::Error, 0, 0.7, 4)];
+        let seqs: [(Dot, usize, f32, usize); 5] = [(Dot::Ready, 0, 1.1, 6), (Dot::Working, 0, 0.64, 8), (Dot::Working, CUSTOM, 0.64, 8), (Dot::Done, 0, 0.45, 4), (Dot::Error, 0, 0.7, 4)];
         for (light, bg) in [(true, 1.0f32), (false, 0.08)] {
             for (state, mode, len, n) in seqs {
                 for k in 0..n {

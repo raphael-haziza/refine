@@ -6,7 +6,7 @@
 // click elsewhere closes it, and it can be dragged by its frame. Switching windows (Alt+Tab)
 // keeps it open, on top, and it is in the Alt+Tab list to come back to. While Claude works its
 // dots turn, as the chip's do. A row of small buttons under it: New (a conversation picked up
-// again), Undo (the last rewrite), Explain and the presets (with a selection), Changes (why the
+// again), Undo (the last rewrite), Explain (with a selection), Changes (why the
 // last rewrite changed what it did; without a selection). It is the indicator's chip, morphing: the chip
 // stretches into the bar around its own dots, which slide to the bar's left edge, and the bar
 // folds back into the chip when it closes. It grows with its text up to MAX_LINES and gives
@@ -52,7 +52,7 @@ thread_local! {
 pub struct Pending { pub target: HWND, pub text: String, pub lead: String, pub core: String, pub trail: String, pub app: String }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Chip { New, Undo, Changes, Explain, Preset(usize) }
+enum Chip { New, Undo, Changes, Explain }
 
 struct Bar {
     hwnd: HWND, edit: HWND, answer: HWND, font: HFONT, brush: HBRUSH,
@@ -192,13 +192,10 @@ pub unsafe fn open(pending: Pending, demo: Option<&str>) {
     let resumed = LAST_CHAT.with(|c| c.borrow_mut().take()).filter(|(_, _, at, core)| at.elapsed() < RESUME && (pending.core.is_empty() || *core == pending.core));
     let recent = LAST.lock().unwrap().as_ref().is_some_and(|l| l.at.elapsed() < RECENT);
     let mut kinds = Vec::new();
-    if resumed.is_some() { kinds.push((Chip::New, "New".to_string())); }
-    if recent { kinds.push((Chip::Undo, "Undo".to_string())); }
-    if recent && pending.core.is_empty() { kinds.push((Chip::Changes, "Changes".to_string())); }
-    if !pending.core.is_empty() {
-        kinds.push((Chip::Explain, "Explain".to_string()));
-        kinds.extend(PRESETS.lock().unwrap().iter().enumerate().map(|(i, p)| (Chip::Preset(i), p.label.clone())));
-    }
+    if resumed.is_some() { kinds.push((Chip::New, "New")); }
+    if recent { kinds.push((Chip::Undo, "Undo")); }
+    if recent && pending.core.is_empty() { kinds.push((Chip::Changes, "Changes")); }
+    if !pending.core.is_empty() { kinds.push((Chip::Explain, "Explain")); }
     let chips = {
         let dc = GetDC(null_mut());
         let old = SelectObject(dc, chip_font as _);
@@ -360,10 +357,6 @@ pub unsafe fn chip(i: usize) {
             let Some((original, result)) = LAST.lock().unwrap().as_ref().map(|l| (l.original.clone(), l.result.clone())) else { return };
             send_text(&format!("Explain briefly the main changes between this original and its rewrite: a few short lines, each as \"old → new: why\".\n\nOriginal:\n{original}\n\nRewrite:\n{result}"), "ask");
         }
-        Chip::Preset(k) => {
-            let Some(instruction) = PRESETS.lock().unwrap().get(k).map(|p| p.instruction.clone()) else { return };
-            send_text(&instruction, "apply");
-        }
     }
 }
 
@@ -493,7 +486,7 @@ pub unsafe fn send(ask: bool) {
     if send_text(message.trim(), if ask { "ask" } else { "auto" }) { SetWindowTextW(edit, w("").as_ptr()); fit(); }
 }
 
-/// Sends `message` to Claude in `mode` (ask, auto or apply; see custom.txt). False when there is
+/// Sends `message` to Claude in `mode` (ask or auto; see custom.txt). False when there is
 /// nothing to send or a reply is still coming.
 unsafe fn send_text(message: &str, mode: &str) -> bool {
     let Some(Some((answer, mut history, first, core, app))) = bar(|b| {
@@ -598,7 +591,7 @@ unsafe fn apply_now(stream: u64) {
 }
 
 /// The text of a reply that edits ("@apply"); an error for anything else.
-pub fn edit_text(r: Result<String, String>) -> Result<String, String> {
+fn edit_text(r: Result<String, String>) -> Result<String, String> {
     r.and_then(|full| match split_marker(&full, true) {
         Some((true, text)) if !text.trim().is_empty() => Ok(text.to_string()),
         _ => Err("not an edit".into()),
