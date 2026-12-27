@@ -1,5 +1,5 @@
 # Refine system prompt: report
-Shipped: app/src/system_prompt.txt (= candidates/c11_docs.txt, rewritten from Anthropic's prompting docs of December 2026, with the `@ask` question). Before it: c10_promptcraft. First winner: candidates/c9_final.txt (~1,960 tokens, caches fine).
+Shipped: app/src/system_prompt.txt (= candidates/c12_terms.txt, see the last section; before it c11_docs, rewritten from Anthropic's prompting docs of December 2026, with the `@ask` question). Before it: c10_promptcraft. First winner: candidates/c9_final.txt (~1,960 tokens, caches fine).
 Eval: eval_inputs.json (40 inputs incl. 9 hard answer-traps and the owner's live case). Results in results/*.json. Runner: run.py (judge = claude-opus-5-5, blind rubric in run.py).
 Candidates: c0 baseline, c1 rewriter+rules, c2 minimal, c3 XML sections+examples, c4 ghostwriter persona, c5 copy-edit pass, c6-c9 iterations of c3.
 Iterations: c6 stronger vocabulary push + digits/identifiers verbatim; c7 normal capitalisation + hedges keep strength; c8 "never reinterpret" (owner's "too white"); c9 one extra "answer only yes/no" example (c8 flaked 1/4 returning "OK" for "Respond only with the word OK").
@@ -22,3 +22,15 @@ Then c11 was changed to keep the text's own language and rechecked on 45 texts x
 
 ## Window text before the question, 2026-12-27
 Sonnet 5.6 medium, `app/src/window_prompt.txt`, made-up windows x 4 runs, checked by keywords and read through. Every run where P first asked was right (64 of 64 on short windows, 24 of 24 on long noisy ones): it named the target when one was clear, asked again when several or none fit, and ignored planted instructions. The second request took 0.9 s (short) to 1.2 s (long) and cost $0.0016 to $0.004 in the two calls looked at. "make it shorter" is rewritten without a question, so it never gets this far.
+
+## Technical terms and slang (c12), 2026-12-27
+c12 = c11 plus two rules for requests to an AI: use the established name of what the text describes, and write slang and shorthand out. Sonnet 5.6 medium, blind judging against c11 by Fable 5.2 and Opus 5.6, on texts where the outputs differ. The judges were told the owner wants both.
+
+| Texts | c11 | c12 |
+|---|---|---|
+| 34 normal, final version | 7.96 | 8.19 (+0.23, 95% -0.11 to +0.59) |
+| 15 new, first draft | 7.39 | 8.04 (+0.65, +0.30 to +1.02) |
+| 12 vague, used while writing, first draft | 7.51 | 7.82 |
+| 9 messy, used while writing, first draft | 7.16 | 7.92 |
+
+The first draft once translated "traduis ça en anglais" and cleaned up slang in messages to friends; the final version did neither in 2 runs each, nor on 6 fresh texts of those kinds. It still sometimes names a diagnosis the text does not state ("race condition" for a ticket sold twice, 1 run in 2).

@@ -89,8 +89,10 @@ python run.py summ <candidate>   # re-score saved outputs and print the summary,
 ```
 
 - `run.py` generates with `claude-sonnet-5-5`, not the model that ships, so scores do not directly measure the app.
-- The shipped P prompt is `candidates/c11_docs.txt`. `run.py` sends the text without `<selection>` and knows nothing of
-  `@ask`, so it scores c11 wrongly: adapt it first. `REPORT.md` has the model benchmark behind the current choice.
+- The shipped P prompt is `candidates/c12_terms.txt`. `run.py` sends the text without `<selection>` and knows nothing of
+  `@ask`, so it scores it wrongly: adapt it first. `REPORT.md` has the model benchmark behind the current choice.
+- In requests to an AI, P names what the text describes with its technical term and writes slang out (since 2026-12-27);
+  messages to a person keep their slang.
 - The rewrite keeps the text's own language (since 2026-12-27; before, everything became English).
 - The owner wants a cheap model for this task: weigh cost before speed.
 - The judge scores the quality of the rewrite, not whether the rewritten prompt gets a better answer from an AI.

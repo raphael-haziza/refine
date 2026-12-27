@@ -16,7 +16,9 @@ Select your text, press <kbd>Win</kbd> + <kbd>Ctrl</kbd>, then <kbd>P</kbd> to s
 
 ## Same request, same language, better words
 
-<img src="docs/examples.png" alt="Three messy prompts, in English, French and Spanish, each above the version Refine pastes. The first goes from 'can u do like a thing where it saves by itself every few min cuz i lost everything twice already, and show somewhere that its saved' to 'can you add an autosave that runs every few minutes, cuz I've already lost everything twice? and display an indicator somewhere confirming that it's saved'.">
+Describe it in your own words. Refine finds the exact term, so the AI knows what you mean.
+
+<img src="docs/examples.png" alt="Three prompts in plain words, in English, French and Spanish, each above the version Refine pastes. The first goes from 'when i type in the search it does it for every letter and its laggy, make it wait a bit before it searches' to 'when I type in the search field, it searches on every keystroke, which makes it laggy; debounce it so it waits briefly before searching'.">
 
 When a prompt never says what to act on, Refine looks for the answer in the text visible in that window. If it is not
 clear there, the dots ask you one short question. Press <kbd>Enter</kbd> alone to skip it.
