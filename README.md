@@ -1,27 +1,25 @@
+<div align="center">
+
+<img src="docs/logo.svg" width="64" alt="">
+
 # Refine
 
-Sharpens your AI prompts where you type them, in any Windows app. One small exe, written in Rust.
+Sharpens your AI prompts where you type them, in any Windows app.<br>
+A tiny tray app, written in Rust.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/demo-dark.gif">
-  <img alt="A selected prompt, 'make it faster, it takes ages when i open it'. Four dots appear and ask 'What is slow to open?'. After the answer, 'the settings page', the prompt is replaced by a precise one." src="docs/demo-light.gif">
-</picture>
+<img src="docs/demo.webp" alt="A prompt is selected in a text field: 'make it faster, it takes ages when i open it'. Win, Ctrl, then P are pressed. Four dots appear and ask 'What is slow to open?'. The answer is 'the settings page', and the prompt becomes 'make the settings page load faster; it takes ages when I open it'.">
 
-Select your text, press **Win+Ctrl**, then:
+Select your text, press <kbd>Win</kbd> + <kbd>Ctrl</kbd>, then <kbd>P</kbd> to sharpen it or <kbd>Z</kbd> to undo.<br>
+<kbd>Esc</kbd> cancels.
 
-| | |
-|---|---|
-| **P** | Rewrite it as a precise prompt, in the same language |
-| **Z** | Undo |
-| **Esc** | Cancel |
+</div>
 
-When your text never says what to act on, Refine looks for the answer in the text visible in that window. If it is not
-clear there, it asks you a short question; press Enter alone to skip it.
+## Same request, same language, better words
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/examples-dark.png">
-  <img alt="Two rough prompts, one in French, next to the precise versions Refine pastes, each in its own language." src="docs/examples-light.png">
-</picture>
+<img src="docs/examples.png" alt="Three rough prompts, in English, French and Spanish, each above the version Refine pastes. The first goes from 'the script crash with KeyError: user_id at line 42 of sync_users.py when the csv has a empty row, fix it but dont change the output format' to 'the script crashes with KeyError: user_id at line 42 of sync_users.py when the CSV contains an empty row; fix it, but don't change the output format'.">
+
+When a prompt never says what to act on, Refine looks for the answer in the text visible in that window. If it is not
+clear there, the dots ask you one short question. Press <kbd>Enter</kbd> alone to skip it.
 
 ## Setup
 
@@ -32,15 +30,17 @@ cd app
 cargo build --release
 ```
 
-Run `app/target/release/refine.exe`, then click its tray icon and choose a **Provider**:
+Run `app/target/release/refine.exe`, click its tray icon, then **Provider**:
 
-- **An API key** (Anthropic, OpenAI, Gemini or OpenRouter), the fastest option: copy it, then pick "Use the copied ...
-  API key". It is kept in Windows Credential Manager.
-- **A Claude, ChatGPT or Gemini subscription**, through [Claude Code](https://code.claude.com),
-  [Codex](https://developers.openai.com/codex) or [Antigravity CLI](https://antigravity.google), installed and signed in.
-  That provider's terms apply.
-- **A local model**, or anything else that speaks OpenAI's format: copy its address, model and key on one line, such as
-  `http://localhost:11434/v1 qwen3`.
+| Who answers | How to set it up |
+|---|---|
+| **API key**, the fastest option<br>Anthropic, OpenAI, Gemini, OpenRouter | Copy the key, then pick **Use the copied … API key** |
+| **Subscription**<br>Claude, ChatGPT, Gemini | Install and sign in to [Claude Code](https://code.claude.com), [Codex](https://developers.openai.com/codex) or [Antigravity CLI](https://antigravity.google), then pick it. That provider's terms apply. |
+| **Local model**, or any address that speaks OpenAI's format | Copy its address, model and key on one line, such as `http://localhost:11434/v1 qwen3` |
 
-The selected text, with its window's name and title, is sent to the provider you choose. The window's visible text is
-sent too, but only when Refine would otherwise have to ask; untick **Use window text** in the tray menu to prevent it.
+## Privacy
+
+- The selected text goes to the provider you choose, with its window's name and title.
+- The window's visible text goes too, but only when Refine would otherwise have to ask you. Untick **Use window text** in
+  the tray menu to prevent it.
+- API keys are kept in Windows Credential Manager.
