@@ -10,12 +10,14 @@ use crate::clipboard::clipboard_text;
 use crate::indicator::paint_icon;
 use crate::provider::{self, Provider};
 use crate::win::*;
+use crate::window;
 
 const CMD_PAUSE: usize = 1;
 const CMD_COPIED: usize = 4;
 const CMD_PROVIDER: usize = 10; // + index in provider::ALL
 const CMD_AUTOSTART: usize = 2;
 const CMD_QUIT: usize = 3;
+const CMD_WINDOW: usize = 5;
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
 struct Tray { paused: bool, icon: HICON, tip: String }
@@ -110,6 +112,7 @@ pub unsafe fn tray_menu() {
     let copied = clipboard_text(main).unwrap_or_default();
     let found = provider::recognise(&copied);
     AppendMenuW(menu, MF_POPUP, provider_menu(found) as usize, w("Provider").as_ptr());
+    AppendMenuW(menu, MF_STRING | if window::enabled() { MF_CHECKED } else { 0 }, CMD_WINDOW, w("Use window text").as_ptr());
     AppendMenuW(menu, MF_STRING | if paused { MF_CHECKED } else { 0 }, CMD_PAUSE, w("Pause").as_ptr());
     AppendMenuW(menu, MF_STRING | if autostart { MF_CHECKED } else { 0 }, CMD_AUTOSTART, w("Start with Windows").as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
@@ -122,6 +125,7 @@ pub unsafe fn tray_menu() {
     DestroyMenu(menu);
     match cmd {
         CMD_PAUSE => { tray(|t| t.paused = !t.paused); refresh_tray(NIM_MODIFY); }
+        CMD_WINDOW => window::set_enabled(!window::enabled()),
         CMD_AUTOSTART => set_autostart(!autostart),
         CMD_QUIT => PostQuitMessage(0),
         CMD_COPIED => if let Some(p) = found { provider::try_out(p, Some(copied.trim().to_string())) },

@@ -4,7 +4,7 @@
 //
 // This file starts everything and routes the main window's messages: hotkey (the shortcut) ->
 // job (a rewrite, start to paste) -> provider (who answers: http for API keys, tool for
-// subscriptions), with clipboard, indicator, ask (the question) and
+// subscriptions), with clipboard, indicator, window (its visible text), ask (the question) and
 // tray around them.
 #![windows_subsystem = "windows"]
 
@@ -18,6 +18,7 @@ mod provider;
 mod tool;
 mod tray;
 mod win;
+mod window;
 
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;

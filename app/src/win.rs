@@ -69,6 +69,14 @@ pub fn theme_is_light(value: &str) -> bool {
     reg_dword(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", value) == Some(1)
 }
 
+/// Where Refine keeps its choices.
+pub const SETTINGS: &str = r"Software\Refine";
+
+pub fn reg_set(path: &str, name: &str, value: &str) {
+    let v = w(value);
+    unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, w(path).as_ptr(), w(name).as_ptr(), REG_SZ, v.as_ptr() as _, (v.len() * 2) as u32); }
+}
+
 fn reg_dword(path: &str, name: &str) -> Option<u32> {
     let (mut v, mut n) = (0u32, 4u32);
     let ok = unsafe { RegGetValueW(HKEY_CURRENT_USER, w(path).as_ptr(), w(name).as_ptr(), RRF_RT_REG_DWORD, null_mut(), &mut v as *mut u32 as _, &mut n) };

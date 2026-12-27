@@ -5,7 +5,6 @@ use std::sync::Mutex;
 
 use serde_json::Value;
 use windows_sys::Win32::Security::Credentials::*;
-use windows_sys::Win32::System::Registry::*;
 
 use crate::http::{self, Api, Format};
 use crate::tool::{self, Tool};
@@ -31,7 +30,6 @@ pub const ALL: [(Provider, &str, &str); 8] = [
     (Custom, "custom", "Custom address"),
 ];
 
-const SETTINGS: &str = r"Software\Refine";
 /// Where the Anthropic key came from before the Provider menu; still read.
 const KEY_VAR: &str = "REFINE_ANTHROPIC_KEY";
 
@@ -209,11 +207,6 @@ fn write_key(name: &str, key: &str) -> bool {
         c.Persist = CRED_PERSIST_LOCAL_MACHINE;
         CredWriteW(&c, 0) != 0
     }
-}
-
-fn reg_set(path: &str, name: &str, value: &str) {
-    let v = w(value);
-    unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, w(path).as_ptr(), w(name).as_ptr(), REG_SZ, v.as_ptr() as _, (v.len() * 2) as u32); }
 }
 
 #[cfg(test)]

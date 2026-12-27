@@ -15,7 +15,8 @@ Select your text, press **Win+Ctrl**, then:
 | **Z** | Undo |
 | **Esc** | Cancel |
 
-Refine asks a short question only when your text never says what to act on. Press Enter alone to skip it.
+When your text never says what to act on, Refine looks for the answer in the text visible in that window. If it is not
+clear there, it asks you a short question; press Enter alone to skip it.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/examples-dark.png">
@@ -41,4 +42,5 @@ Run `app/target/release/refine.exe`, then click its tray icon and choose a **Pro
 - **A local model**, or anything else that speaks OpenAI's format: copy its address, model and key on one line, such as
   `http://localhost:11434/v1 qwen3`.
 
-The selected text, with its window's name and title, is sent to the provider you choose.
+The selected text, with its window's name and title, is sent to the provider you choose. The window's visible text is
+sent too, but only when Refine would otherwise have to ask; untick **Use window text** in the tray menu to prevent it.

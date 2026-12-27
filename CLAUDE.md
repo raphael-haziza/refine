@@ -26,7 +26,8 @@ cargo build --release
   single-instance check, and logs how many frames came late: use it to check the look and the smoothness.
 - Never send synthetic keys or clicks to test the app. Limit captures to Refine's own window and delete them after.
 - The code is hand-formatted with long lines; don't run `cargo fmt` over it.
-- Failures are logged to `%TEMP%\refine.log`, some with window titles. Successes are not logged.
+- Failures are logged to `%TEMP%\refine.log`, some with window titles. Successes are not logged,
+  except one line per window text check (program, characters read, time, outcome; never the text).
 
 ## Architecture
 
@@ -59,6 +60,13 @@ Anthropic key. To add one: a row in `ALL`, its route in `Provider::api`, and its
 `<question>` section of the prompt defines it). The answer goes back as `<answer>` in the same conversation; a second
 question is an error, and if the user has left the window the text is rewritten as it stands. `ask` is an invisible
 window with a real EDIT control, so typing, accents and paste are Windows' own; `indicator` draws what it holds.
+
+**Window text.** Before a first question is shown, the request's thread reads the text visible in the window (`window`, UI
+Automation called through its vtable) and sends it with `window_prompt.txt` as one more turn: the reply is the rewrite,
+or the question again, which then goes to the user without that turn. `system_prompt.txt` does not mention it, so clear
+prompts are unaffected. The text is data someone else may have written: keep it inside `<window>`. Apps built on
+Chromium give nothing on the first read, hence `wake`. Only Text elements
+are read; checked with Claude and Firefox, not with terminals or code editors.
 
 **Indicator.** One thread, one layered window, one frame per screen refresh. Every movement is a `Spring` solved exactly
 for the frame's time, so it is smooth at any refresh rate and can be redirected midway; letters follow the dots' actual
