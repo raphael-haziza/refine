@@ -20,6 +20,9 @@ Describe it in your own words. Refine finds the exact term, so the AI knows what
 
 <img src="docs/examples.png" alt="Three prompts in plain words, in English, French and Spanish, each above the version Refine pastes. The first goes from 'when i type in the search it does it for every letter and its laggy, make it wait a bit before it searches' to 'when I type in the search field, it searches on every keystroke, which makes it laggy; debounce it so it waits briefly before searching'.">
 
+Leave a note in square brackets and Refine fills it in: `a quiz on the planets, [list them from the sun]` comes back with
+all eight. Brackets in code, links or `[Image #1]` stay as they are.
+
 When a prompt never says what to act on, Refine looks for the answer in the text visible in that window. If it is not
 clear there, the dots ask you one short question. Press <kbd>Enter</kbd> alone to skip it.
 

@@ -1,5 +1,5 @@
 # Refine system prompt: report
-Shipped: app/src/system_prompt.txt (= candidates/c12_terms.txt, see the last section; before it c11_docs, rewritten from Anthropic's prompting docs of December 2026, with the `@ask` question). Before it: c10_promptcraft. First winner: candidates/c9_final.txt (~1,960 tokens, caches fine).
+Shipped: app/src/system_prompt.txt (= candidates/c13_inserts.txt, see the last sections; before it c11_docs, rewritten from Anthropic's prompting docs of December 2026, with the `@ask` question). Before it: c10_promptcraft. First winner: candidates/c9_final.txt (~1,960 tokens, caches fine).
 Eval: eval_inputs.json (40 inputs incl. 9 hard answer-traps and the owner's live case). Results in results/*.json. Runner: run.py (judge = claude-opus-5-5, blind rubric in run.py).
 Candidates: c0 baseline, c1 rewriter+rules, c2 minimal, c3 XML sections+examples, c4 ghostwriter persona, c5 copy-edit pass, c6-c9 iterations of c3.
 Iterations: c6 stronger vocabulary push + digits/identifiers verbatim; c7 normal capitalisation + hedges keep strength; c8 "never reinterpret" (owner's "too white"); c9 one extra "answer only yes/no" example (c8 flaked 1/4 returning "OK" for "Respond only with the word OK").
@@ -34,3 +34,6 @@ c12 = c11 plus two rules for requests to an AI: use the established name of what
 | 9 messy, used while writing, first draft | 7.16 | 7.92 |
 
 The first draft once translated "traduis ça en anglais" and cleaned up slang in messages to friends; the final version did neither in 2 runs each, nor on 6 fresh texts of those kinds. It still sometimes names a diagnosis the text does not state ("race condition" for a ticket sold twice, 1 run in 2).
+
+## Instructions in square brackets (c13), 2026-12-28
+c13 = c12 plus `<inserts>`: an instruction in brackets is carried out in place. Read by hand, not judged: 10 texts with an instruction and 11 with other brackets (code, links, checkboxes, log lines, `[Image #1]`, template fields, an injection), 3 runs each on Sonnet 5.6 medium and 1 on Opus 5.6 low: all as intended. On the 91 earlier texts, 2 runs each, the automatic checks found the same as for c12 (6 lost, no needless or missed question).
