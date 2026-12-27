@@ -12,9 +12,23 @@
 // folds back into the chip when it closes. It grows with its text up to MAX_LINES and gives
 // focus back to the app before the job starts.
 
-use super::*;
-use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+use std::cell::{Cell, RefCell};
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Graphics::Dwm::{DwmFlush, DwmSetWindowAttribute};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+
+use crate::clipboard::wait;
+use crate::indicator::*;
+use crate::job::{begin_job, post_result, undo_last, LAST};
+use crate::provider::stream_reply;
+use crate::tray::make_icon;
+use crate::win::*;
+
+/// C: the owner's own instruction, typed in the bar.
+const PROMPT: &str = include_str!("custom.txt");
 
 const WIDTH: f32 = 420.0;
 const PAD_X: f32 = 12.0;
@@ -267,9 +281,9 @@ pub unsafe fn open(pending: Pending, demo: Option<&str>) {
 fn glyph_pixels(size: i32, scale: f32, light: bool, bg: u32, turn: Option<f32>) -> Vec<u32> {
     let mut px = vec![0u32; (size * size) as usize];
     let sc = match turn {
-        Some(t) => frame(Dot::Working, t % LAP, 0.0, CUSTOM).unwrap(),
+        Some(t) => frame(Dot::Working(Motion::Turn), t % LAP, 0.0).unwrap(),
         None => {
-            let mut sc = frame(Dot::Working, 0.3, 0.0, 0).unwrap(); // mid-lap: the plain grid
+            let mut sc = frame(Dot::Working(Motion::Lap), 0.3, 0.0).unwrap(); // mid-lap: the plain grid
             for d in &mut sc.dots { d[3] = 0.8; }
             sc
         }
@@ -523,13 +537,12 @@ unsafe fn send_text(message: &str, mode: &str) -> bool {
     settle();
 
     std::thread::spawn(move || {
-        let main = MAIN.load(Ordering::SeqCst) as HWND;
-        let r = stream_reply(PROMPTS[CUSTOM], &app, &history, |piece| {
-            PostMessageW(main, WM_APP_BAR_DELTA, stream as usize, Box::into_raw(Box::new(piece.to_string())) as isize);
+        let r = stream_reply(PROMPT, &app, &history, |piece| {
+            post_box(WM_APP_BAR_DELTA, stream as usize, piece.to_string());
             LIVE_STREAM.load(Ordering::SeqCst) == stream
         });
         if let Err(e) = &r { log(e); }
-        PostMessageW(main, WM_APP_BAR_END, stream as usize, Box::into_raw(Box::new(r)) as isize);
+        post_box(WM_APP_BAR_END, stream as usize, r);
     });
     true
 }
@@ -597,7 +610,7 @@ unsafe fn invalidate_glyph() {
 unsafe fn apply_now(stream: u64) {
     let Some((pending, finished)) = close(true) else { return };
     wait(40); // let the app take the keyboard back
-    let id = begin_job(pending, CUSTOM);
+    let id = begin_job(pending, Motion::Turn);
     match finished {
         Some(r) => finish_apply(id, r),
         None => APPLYING.with(|a| a.set(Some((stream, id)))),
@@ -746,7 +759,7 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_LBUTTONUP => {
             let (x, y) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
-            if let Some(Some(i)) = bar(|b| chip_at(b, x, y)) { PostMessageW(MAIN.load(Ordering::SeqCst) as HWND, WM_APP_BAR_CHIP, i, 0); }
+            if let Some(Some(i)) = bar(|b| chip_at(b, x, y)) { post(WM_APP_BAR_CHIP, i, 0); }
             return 0;
         }
         // After a drag, move everything the morph is anchored to by the same amount, and give
@@ -763,7 +776,7 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         // keyboard (Alt+Tab, Win) keeps it. A click is the only way out with a mouse button down.
         WM_ACTIVATE if (wp & 0xFFFF) as u32 == WA_INACTIVE => {
             let click = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].iter().any(|&k| GetAsyncKeyState(k as i32) < 0);
-            if click && bar(|b| !b.closing) == Some(true) { PostMessageW(MAIN.load(Ordering::SeqCst) as HWND, WM_APP_BAR_DONE, 0, 0); }
+            if click && bar(|b| !b.closing) == Some(true) { post(WM_APP_BAR_DONE, 0, 0); }
         }
         // Back to the bar (Alt+Tab, a click on it): the keyboard goes to the field.
         WM_ACTIVATE => { if let Some(edit) = bar(|b| b.edit) { SetFocus(edit); } return 0; }

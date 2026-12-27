@@ -1,0 +1,226 @@
+// The life of a rewrite: the shortcut picks up the selection, Claude rewrites it, and the result
+// is pasted over it, or waits for its window to come back.
+
+use std::cell::RefCell;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
+
+use crate::clipboard::*;
+use crate::hotkey::{Action, PASTED_IN};
+use crate::indicator::{dot_hide, dot_show, Dot, Motion};
+use crate::provider::stream_reply;
+use crate::win::*;
+use crate::{bar, tray};
+
+/// P: refine into precise English, shaped as a good prompt.
+const REFINE_PROMPT: &str = include_str!("system_prompt.txt");
+const MAX_CHARS: usize = 20_000;
+// A finished result waits this long for its window to come back, then it is dropped.
+const RESULT_TTL: Duration = Duration::from_secs(600);
+
+// The job waiting for Claude (0 = none): Esc clears it, and its request stops at the next fragment.
+static ACTIVE_JOB: AtomicU64 = AtomicU64::new(0);
+// The last rewrite pasted into an app: for Undo and Explain.
+pub static LAST: Mutex<Option<Last>> = Mutex::new(None);
+
+pub struct Last { target: HWND, pub original: String, pub result: String, pub at: Instant }
+unsafe impl Send for Last {}
+
+// A job lives from the shortcut until its result is pasted (or parked on the clipboard).
+// `result` is set once Claude answers; until then Esc cancels it.
+struct Job { id: u64, target: HWND, original: String, lead: String, trail: String, result: Option<(String, Instant)> }
+
+// The current job and the last id given. Borrows are short: nothing pumps messages inside one.
+thread_local! { static JOB: RefCell<(Option<Job>, u64)> = const { RefCell::new((None, 0)) }; }
+
+fn job<R>(f: impl FnOnce(&mut Option<Job>) -> R) -> R { JOB.with(|j| f(&mut j.borrow_mut().0)) }
+
+/// Whether Claude is still working on one.
+pub fn is_running() -> bool { job(|j| j.as_ref().is_some_and(|j| j.result.is_none())) }
+
+/// The letter after Win+Ctrl was pressed.
+pub unsafe fn on_hotkey(action: Action) {
+    let (main, busy) = (main_hwnd(), tray::paused() || is_running());
+    // The waiting chip is up: every way out of here must end it, or it stays on screen.
+    if bar::is_open() && action == Action::Bar { dot_hide(); return bar::focus(); }
+    if busy || bar::is_open() { return dot_show(Dot::Cancel); }
+    // A finished result still waiting for its window is dropped in favour of the new request.
+    job(|j| *j = None);
+    if action == Action::Undo { return undo_last(); }
+    let target = GetForegroundWindow();
+    // No usable window in front, e.g. Refine's own hidden window right after its tray menu.
+    if target.is_null() || target == main { log("copy: no app window in front"); return dot_show(Dot::Error); }
+    // C works without a selection too: the result is then typed in at the cursor. It waits less
+    // for a copy that may never come, so the bar opens quickly.
+    let bar_open = action == Action::Bar;
+    let text = match copy_selection(main, if bar_open { 450 } else { 900 }) {
+        Some(t) => t,
+        None if bar_open => String::new(),
+        None => return dot_show(Dot::Error),
+    };
+
+    let (lead, core, trail) = split_ws(&text);
+    if (core.is_empty() && !bar_open) || core.chars().count() > MAX_CHARS { log("copy: selection empty or too long"); return dot_show(Dot::Error); }
+    let p = bar::Pending { target, lead: lead.to_string(), core: core.to_string(), trail: trail.to_string(), text, app: app_context(target) };
+    if bar_open {
+        // Ask for the instruction first; the job starts when the bar is sent.
+        dot_show(Dot::Cancel);
+        return bar::open(p, None);
+    }
+    start_job(p);
+}
+
+/// Undoes the last rewrite from anywhere: its app comes back to the front and gets Ctrl+Z. If
+/// something was typed there since, Ctrl+Z would undo that instead, so the original text goes to
+/// the clipboard for Ctrl+V.
+pub unsafe fn undo_last() {
+    let Some(last) = LAST.lock().unwrap().take().filter(|l| IsWindow(l.target) != 0) else {
+        log("undo: nothing to undo");
+        return dot_show(Dot::Error);
+    };
+    if GetForegroundWindow() != last.target { force_foreground(last.target); wait(80); }
+    if !wait_keys_up() || GetForegroundWindow() != last.target { return dot_show(Dot::Cancel); }
+    if PASTED_IN.swap(0, Ordering::SeqCst) != last.target as isize {
+        return dot_show(if clipboard_set_text(main_hwnd(), &last.original) { Dot::Parked } else { Dot::Error });
+    }
+    send_chord(b'Z' as u16);
+    dot_show(Dot::Done);
+}
+
+/// The app the text comes from, for tone: its program name and window title.
+unsafe fn app_context(hwnd: HWND) -> String {
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    let mut exe = String::new();
+    let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+    if !process.is_null() {
+        let (mut buf, mut n) = ([0u16; 260], 260u32);
+        if QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut n) != 0 {
+            let path = String::from_utf16_lossy(&buf[..n as usize]);
+            exe = path.rsplit('\\').next().unwrap_or("").to_string();
+        }
+        CloseHandle(process);
+    }
+    let mut buf = [0u16; 256];
+    let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), 256).max(0) as usize;
+    let title: String = String::from_utf16_lossy(&buf[..n]).chars().take(80).collect();
+    format!("{exe} (window: \"{title}\")")
+}
+
+unsafe fn start_job(p: bar::Pending) {
+    let (app, content) = (p.app.clone(), p.core.clone());
+    let id = begin_job(p, Motion::Lap);
+    std::thread::spawn(move || {
+        let r = stream_reply(REFINE_PROMPT, &app, &[serde_json::json!({"role": "user", "content": content})],
+            |_| ACTIVE_JOB.load(Ordering::SeqCst) == id);
+        post_result(id, r);
+    });
+}
+
+pub unsafe fn post_result(id: u64, r: Result<String, String>) {
+    if let Err(e) = &r { log(e); }
+    post_box(WM_APP_RESULT, id as usize, r);
+}
+
+/// Registers the job and shows the working chip; its result arrives later as WM_APP_RESULT.
+pub unsafe fn begin_job(p: bar::Pending, motion: Motion) -> u64 {
+    let bar::Pending { target, text, lead, trail, .. } = p;
+    let id = JOB.with(|j| {
+        let (job, last_id) = &mut *j.borrow_mut();
+        *last_id += 1;
+        *job = Some(Job { id: *last_id, target, original: text, lead, trail, result: None });
+        *last_id
+    });
+    ACTIVE_JOB.store(id, Ordering::SeqCst);
+    dot_show(Dot::Working(motion));
+    id
+}
+
+pub unsafe fn on_result(id: u64, result: Result<String, String>) {
+    if !job(|j| j.as_ref().is_some_and(|j| j.id == id)) { return; } // cancelled or replaced
+    ACTIVE_JOB.store(0, Ordering::SeqCst);
+    match result {
+        Err(e) => {
+            job(|j| *j = None);
+            tray::set_tip(&format!("Refine: {}", e.chars().take(100).collect::<String>()));
+            dot_show(Dot::Error);
+        }
+        Ok(t) => {
+            job(|j| j.as_mut().unwrap().result = Some((t, Instant::now())));
+            tray::set_tip("");
+            // In another window now: wait there quietly, paste when the user comes back.
+            if !deliver() { dot_show(Dot::Cancel); }
+        }
+    }
+}
+
+/// Pastes a finished result once its window is in front again. The selection is copied once
+/// more first: only if it is still exactly the original text is it replaced. Otherwise (the user
+/// typed or moved on) the result is left on the clipboard for Ctrl+V. False while the window is
+/// still in the background.
+pub unsafe fn deliver() -> bool {
+    let main = main_hwnd();
+    let done = job(|slot| {
+        slot.take_if(|j| j.result.as_ref().is_some_and(|(_, at)| at.elapsed() > RESULT_TTL));
+        slot.take_if(|j| j.result.is_some() && GetForegroundWindow() == j.target)
+    });
+    let Some(done) = done else { return false };
+    let out = rejoin(&done.lead, &done.result.as_ref().unwrap().0, &done.trail);
+    // With no selection there is nothing to compare: the result goes in at the cursor.
+    let unchanged = if done.original.is_empty() { wait_keys_up() } else { copy_selection(main, 900).is_some_and(|t| same_text(&t, &done.original)) };
+    // The user switched windows meanwhile: keep the result for when they come back.
+    if GetForegroundWindow() != done.target { job(|j| *j = Some(done)); return false; }
+    if !unchanged {
+        log("paste: the selection changed meanwhile; result left on the clipboard");
+        dot_show(if clipboard_set_text(main, &out) { Dot::Parked } else { Dot::Error });
+        return true;
+    }
+    if !paste(main, &out) { dot_show(Dot::Error); return true; }
+    PASTED_IN.store(done.target as isize, Ordering::SeqCst);
+    dot_show(Dot::Done);
+    *LAST.lock().unwrap() = Some(Last {
+        target: done.target, original: done.original.trim().to_string(), result: out.trim().to_string(), at: Instant::now(),
+    });
+    true
+}
+
+fn same_text(a: &str, b: &str) -> bool { a.replace("\r\n", "\n") == b.replace("\r\n", "\n") }
+
+pub unsafe fn cancel_job() {
+    if job(|j| j.take_if(|j| j.result.is_none()).is_some()) {
+        bar::stop_stream();
+        dot_show(Dot::Cancel);
+    }
+}
+
+/// Leading whitespace, the text, trailing whitespace: the selection's surrounding spaces and
+/// newlines survive the rewrite untouched.
+fn split_ws(text: &str) -> (&str, &str, &str) {
+    let start = text.len() - text.trim_start().len();
+    let end = text.trim_end().len().max(start);
+    (&text[..start], &text[start..end], &text[end..])
+}
+
+/// Rebuilds the pasted text with Windows line endings, which every edit control accepts.
+fn rejoin(lead: &str, rewritten: &str, trail: &str) -> String {
+    format!("{lead}{}{trail}", rewritten.trim()).replace("\r\n", "\n").replace('\n', "\r\n")
+}
+
+/// Esc, from the hook's thread: gives up on the running job.
+pub fn escape() {
+    if ACTIVE_JOB.swap(0, Ordering::SeqCst) != 0 { post(WM_APP_CANCEL, 0, 0); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whitespace_round_trip() {
+        assert_eq!(split_ws("  hi there\r\n"), ("  ", "hi there", "\r\n"));
+        assert_eq!(split_ws("   "), ("   ", "", ""));
+        assert_eq!(rejoin("  ", "Hello\nworld\n", "\r\n"), "  Hello\r\nworld\r\n");
+    }
+}
