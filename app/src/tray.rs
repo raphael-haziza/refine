@@ -6,10 +6,14 @@ use windows_sys::Win32::System::LibraryLoader::*;
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::UI::Shell::*;
 
+use crate::clipboard::clipboard_text;
 use crate::indicator::{frame, paint, Dot, Motion, CHIP_HALF};
+use crate::provider::{self, Provider};
 use crate::win::*;
 
 const CMD_PAUSE: usize = 1;
+const CMD_COPIED: usize = 4;
+const CMD_PROVIDER: usize = 10; // + index in provider::ALL
 const CMD_AUTOSTART: usize = 2;
 const CMD_QUIT: usize = 3;
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -71,12 +75,44 @@ pub unsafe fn make_icon(paused: bool) -> HICON {
     icon
 }
 
+/// A Windows notification from the tray icon.
+pub unsafe fn notify(title: &str, text: &str) {
+    let mut nid = tray_data(main_hwnd());
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_NONE;
+    let fill = |to: &mut [u16], s: &str| { let last = to.len() - 1; for (t, c) in to[..last].iter_mut().zip(s.encode_utf16()) { *t = c; } };
+    fill(&mut nid.szInfoTitle, title);
+    fill(&mut nid.szInfo, text);
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+/// The Provider submenu: what is ready, and a key or address waiting on the clipboard.
+unsafe fn provider_menu(copied: Option<Provider>) -> HMENU {
+    let menu = CreatePopupMenu();
+    for (i, &(p, _, label)) in provider::ALL.iter().enumerate() {
+        let (ready, plan) = (p.available(), matches!(p, Provider::Plan(_)));
+        if !ready && !plan { continue; }
+        let label = if ready { label.to_string() } else { format!("{label} (app not installed)") };
+        let state = if provider::current() == Some(p) { MF_CHECKED } else { 0 } | if ready { 0 } else { MF_GRAYED };
+        AppendMenuW(menu, MF_STRING | state, CMD_PROVIDER + i, w(&label).as_ptr());
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    match copied {
+        Some(p) => AppendMenuW(menu, MF_STRING, CMD_COPIED, w(&format!("Use the copied {}", p.label())).as_ptr()),
+        None => AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w("To add an API key, copy it and reopen this menu").as_ptr()),
+    };
+    menu
+}
+
 pub unsafe fn tray_menu() {
     let (main, paused) = (main_hwnd(), paused());
     let autostart = reg_string(RUN_KEY, "Refine").is_some();
     let menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w("Refine  ·  Win+Ctrl").as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    let copied = clipboard_text(main).unwrap_or_default();
+    let found = provider::recognise(&copied);
+    AppendMenuW(menu, MF_POPUP, provider_menu(found) as usize, w("Provider").as_ptr());
     AppendMenuW(menu, MF_STRING | if paused { MF_CHECKED } else { 0 }, CMD_PAUSE, w("Pause").as_ptr());
     AppendMenuW(menu, MF_STRING | if autostart { MF_CHECKED } else { 0 }, CMD_AUTOSTART, w("Start with Windows").as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
@@ -91,6 +127,8 @@ pub unsafe fn tray_menu() {
         CMD_PAUSE => { tray(|t| t.paused = !t.paused); refresh_tray(NIM_MODIFY); }
         CMD_AUTOSTART => set_autostart(!autostart),
         CMD_QUIT => PostQuitMessage(0),
+        CMD_COPIED => if let Some(p) = found { provider::try_out(p, Some(copied.trim().to_string())) },
+        i if i >= CMD_PROVIDER => provider::try_out(provider::ALL[i - CMD_PROVIDER].0, None),
         _ => {}
     }
 }

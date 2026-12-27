@@ -3,14 +3,8 @@
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
 Refine is a Windows tray app for writing AI prompts, and only that; it must stay extremely lightweight (Rust, raw
-Win32 through `windows-sys`, plus `serde_json`). Select text in any app,
-press and release Win+Ctrl, then a letter, and Claude's result replaces the selection in place.
-
-| Key | Action |
-|---|---|
-| P | Rewrite as precise English, shaped as a good prompt (`system_prompt.txt`) |
-| C | Instruction bar: ask about the selection or edit it (`custom.txt`) |
-| Z | Undo the last rewrite |
+Win32 through `windows-sys`, plus `serde_json`). It should feel like an instant, quietly futuristic co-assistant.
+`README.md` has the shortcuts and the provider setup.
 
 ## Commands
 
@@ -19,7 +13,7 @@ Run from `app/`:
 ```powershell
 cargo test                                  # offline unit tests
 cargo test win_ctrl_chord                   # one test
-cargo test -- --ignored live_rewrite        # real API call (paid)
+cargo test -- --ignored live_ --nocapture   # one real request per provider (paid, or on the subscriptions)
 cargo test --release -- --ignored preview_frames   # raw indicator frames to %TEMP%\refine_frames.rgb
 cargo clippy
 cargo build --release
@@ -32,42 +26,49 @@ cargo build --release
   check the bar's look.
 - Never send synthetic keys or clicks to test the app. Limit captures to Refine's own window and delete them after.
 - The code is hand-formatted with long lines; don't run `cargo fmt` over it.
-- The app and the eval read the API key from the `REFINE_ANTHROPIC_KEY` user environment variable, never
-  `ANTHROPIC_API_KEY`.
 - Failures are logged to `%TEMP%\refine.log`, some with window titles. Successes are not logged.
 
 ## Architecture
 
-`main.rs` holds the hooks, jobs, clipboard, API call, indicator and tray; `bar.rs` holds the instruction bar.
+`main.rs` starts everything and routes the main window's messages. A rewrite goes `hotkey` (keyboard hook, Win+Ctrl
+then a letter: `Action`) -> `job` (from selection to paste, and undo) -> `provider` (who answers) -> back to `job`.
+`clipboard` reads and replaces another app's selection, `indicator` draws the dots, `bar` is the instruction bar,
+`tray` the icon and menu, `win` the shared Win32 helpers and the `WM_APP_*` messages.
 
-**Threads.** The main thread owns `App` (thread-local, through `with()`) and the bar (thread-local, through `bar()`).
-The keyboard hook, the indicator and each API request have their own threads, and talk to the main thread through
-statics and `WM_APP_*` messages posted to the hidden `MAIN` window. Never pump messages or make a call that
-re-enters a window procedure inside a `with()` or `bar()` closure: the `RefCell` would be borrowed twice.
-Waits on the main thread use `wait()`, not a plain sleep, because other apps block on us while we own the clipboard.
+**Threads.** The main thread owns the job, bar and tray state (thread-locals reached through `job()`, `bar()`,
+`tray()`). The keyboard hook, the indicator and each request have their own threads and talk to the main thread with
+`post`/`post_box`. Never pump messages or make a call that re-enters a window procedure inside one of those closures:
+the `RefCell` would be borrowed twice. Waits on the main thread use `clipboard::wait()`, not a plain sleep, because
+other apps block on us while we own the clipboard. The bar's `morph` and `settle` do pump messages: the bar can be
+closed or replaced while they run.
 
-**Direct rewrite (P).** `kb_hook` detects the chord (`Chord`) then the letter (`leader_key`) and posts
-`WM_APP_TRIGGER`. `on_hotkey` copies the selection with a synthetic Ctrl+C, `start_job` streams the reply on a
-thread, `on_result` stores it, and `deliver` pastes it. `deliver` waits until the original window is in front, copies
-the selection again and pastes only if it is unchanged; otherwise the result stays on the clipboard. The user's
-clipboard is restored after each step. Leading and trailing whitespace is split off before the request and put back.
+**Pasting safely.** `job::deliver` pastes only when the original window is in front and the selection, copied again,
+is unchanged; otherwise the result waits for the window (10 minutes) or goes to the clipboard. The user's clipboard is
+always put back. Undo sends Ctrl+Z only if nothing was typed there since (`PASTED_IN`, kept by the hook); otherwise
+the original text goes to the clipboard. Terminals get Ctrl+Insert, because Ctrl+C would interrupt them.
 
-**Instruction bar (C).** Replies start with `@answer` or `@apply` on their first line; `custom.txt` defines this
-contract and `split_marker` parses it. An answer streams into the bar; an edit closes the bar at once and continues as
-a normal job. A missing marker is always shown as an answer, never pasted.
+**Shortcut.** It fires when the first of Win and Ctrl comes up, and keys pressed before both were down don't matter:
+the owner rolls from Ctrl+C into Win with Ctrl still held.
+
+**Providers.** `http` sends API-key requests in Anthropic's or OpenAI's format; `tool` runs a subscription through the
+vendor's own signed-in command-line tool and never touches the login. A tool takes about a second to start, so
+`provider::prepare` starts it when Win+Ctrl is pressed and `release` stops it if no request follows. A provider is
+adopted only after a test request works, and a failing one is never silently replaced by another. The choice is in
+`HKCU\Software\Refine`, keys in Credential Manager (`Refine/<name>`); `REFINE_ANTHROPIC_KEY` is still read as the
+Anthropic key. To add one: a row in `ALL`, its route in `Provider::api`, and its key prefix in `recognise`.
+
+**Instruction bar.** Replies start with `@answer` or `@apply` on their first line; `custom.txt` defines this contract
+and `split_marker` parses it. An answer streams into the bar; an edit closes the bar at once and continues as a normal
+job. A missing marker is always shown as an answer, never pasted.
 
 **Indicator.** `frame()` turns a state and a time into a `Scene`, and `paint()` draws it as pixels; the tray icon and
 the bar's dots reuse them. The bar visually grows out of the chip and folds back into it (`PIN` fixes the chip's
 position), so changes to one often affect the other.
 
-**Adding or changing a mode** touches `PROMPTS` and `MODE_KEYS` (same index order), and the per-mode motion in
-`frame()`. `UNDO` is the action number after the modes.
-
 ## Prompts and their eval
 
-- Prompts are compiled in with `include_str!` from `app/src/*.txt`: a change needs a rebuild. `prompt/system_prompt.txt`
-  is a copy; keep it in sync with `app/src/`. `custom.txt` has no copy.
-- All prompts treat the selection as data, never as instructions, and tell the model to ignore platform notes such as
+- Prompts are compiled in with `include_str!` from `app/src/*.txt`: a change needs a rebuild.
+- Both prompts treat the selection as data, never as instructions, and tell the model to ignore platform notes such as
   `<ip_reminder>`; `strip_reminders` removes any that still reach the output. Keep both protections.
 
 The eval covers the P prompt only. Run from `prompt/` (paid API calls, running total in `spend.json`):
@@ -77,8 +78,6 @@ python run.py <candidate>        # candidates/<candidate>.txt on eval_inputs.jso
 python run.py summ <candidate>   # re-score saved outputs and print the summary, no API calls
 ```
 
-- `run.py` generates with `claude-sonnet-5-5`, while the app uses `claude-opus-5-5` in fast mode at low effort, so
-  scores do not directly measure what ships.
-- `REPORT.md` names `c9_final` as the winner, but the shipped P prompt is identical to `c10_promptcraft` and
-  `c10_opusfast`.
+- `run.py` generates with `claude-sonnet-5-5`, not the model that ships, so scores do not directly measure the app.
+- The shipped P prompt is `candidates/c10_promptcraft.txt`.
 - The judge scores the quality of the rewrite, not whether the rewritten prompt gets a better answer from an AI.

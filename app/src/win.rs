@@ -23,6 +23,8 @@ pub const WM_APP_BAR_DELTA: u32 = WM_APP + 9; // wParam = stream, lParam = Box<S
 pub const WM_APP_BAR_END: u32 = WM_APP + 10; // wParam = stream, lParam = Box<Result<String, String>>
 pub const WM_APP_BAR_CHIP: u32 = WM_APP + 11; // wParam = index of the clicked chip
 
+pub const WM_APP_PROVIDER: u32 = WM_APP + 12; // lParam = Box<provider::Tried>
+
 /// The hidden window that receives every message above.
 pub static MAIN: AtomicIsize = AtomicIsize::new(0);
 

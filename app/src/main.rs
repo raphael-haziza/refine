@@ -4,16 +4,18 @@
 // tray icon.
 //
 // This file starts everything and routes the main window's messages: hotkey (the shortcut) ->
-// job (a rewrite, start to paste) -> provider (the request), with clipboard, indicator, bar and
-// tray around them.
+// job (a rewrite, start to paste) -> provider (who answers: http for API keys, tool for
+// subscriptions), with clipboard, indicator, bar and tray around them.
 #![windows_subsystem = "windows"]
 
 mod bar;
 mod clipboard;
 mod hotkey;
+mod http;
 mod indicator;
 mod job;
 mod provider;
+mod tool;
 mod tray;
 mod win;
 
@@ -38,10 +40,7 @@ fn main() {
         if !demo {
             CreateMutexW(null(), 1, w("Local\\RefineSingleInstance").as_ptr());
             if GetLastError() == ERROR_ALREADY_EXISTS { return; }
-            if !provider::init() {
-                MessageBoxW(null_mut(), w("Set the REFINE_ANTHROPIC_KEY user environment variable to your Anthropic API key.").as_ptr(), w("Refine").as_ptr(), MB_OK | MB_ICONWARNING);
-                return;
-            }
+            provider::init();
         }
         tray::allow_dark_menus();
 
@@ -66,6 +65,7 @@ fn main() {
         SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, null_mut(), Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT);
         hotkey::start();
         tray::refresh_tray(NIM_ADD);
+        if provider::current().is_none() { tray::notify("One step left", "Click the Refine icon, then Provider, to choose who answers."); }
 
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -80,28 +80,37 @@ unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, _: HWND, _: i3
     job::deliver();
 }
 
+/// Stops a subscription tool started for a request that did not come.
+fn release_unused() { if !job::is_running() && !bar::is_open() { provider::release(); } }
+
 unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_APP_ARMED => {
             if tray::paused() || job::is_running() { hotkey::disarm(); } else {
                 *PIN.lock().unwrap() = None;
                 dot_show(Dot::Ready);
+                job::prepare();
                 SetTimer(hwnd, TIMER_LEADER, hotkey::LEADER_TIMEOUT.as_millis() as u32, None);
             }
         }
-        WM_APP_DISARM => { KillTimer(hwnd, TIMER_LEADER); dot_show(Dot::Cancel); }
+        WM_APP_DISARM => { KillTimer(hwnd, TIMER_LEADER); dot_show(Dot::Cancel); release_unused(); }
         WM_APP_TRIGGER => {
             KillTimer(hwnd, TIMER_LEADER);
             if let Some(action) = hotkey::Action::from_wparam(wp) { job::on_hotkey(action); }
+            release_unused();
         }
         // The timer can tick a little early, or belong to an earlier Win+Ctrl: wait the rest.
         WM_TIMER if wp == TIMER_LEADER => match hotkey::time_left() {
             Some(left) => { SetTimer(hwnd, TIMER_LEADER, left.as_millis() as u32 + 1, None); }
-            None => { KillTimer(hwnd, TIMER_LEADER); hotkey::disarm(); dot_show(Dot::Cancel); }
+            None => { KillTimer(hwnd, TIMER_LEADER); hotkey::disarm(); dot_show(Dot::Cancel); release_unused(); }
         },
         WM_TIMER if wp == clipboard::TIMER_RESTORE => clipboard::restore_after_paste(hwnd),
         WM_APP_RESULT => job::on_result(wp as u64, *Box::from_raw(lp as *mut Result<String, String>)),
         WM_APP_CANCEL => job::cancel_job(),
+        WM_APP_PROVIDER => {
+            let (title, text) = provider::tried(*Box::from_raw(lp as *mut provider::Tried));
+            tray::notify(title, &text);
+        }
         WM_APP_BAR_DONE => bar::finish(),
         WM_APP_BAR_SEND => bar::send(wp != 0),
         WM_APP_BAR_DELTA => bar::delta(wp as u64, *Box::from_raw(lp as *mut String)),

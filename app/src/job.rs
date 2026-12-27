@@ -10,7 +10,7 @@ use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNa
 use crate::clipboard::*;
 use crate::hotkey::{Action, PASTED_IN};
 use crate::indicator::{dot_hide, dot_show, Dot, Motion};
-use crate::provider::stream_reply;
+use crate::provider::{self, stream_reply};
 use crate::win::*;
 use crate::{bar, tray};
 
@@ -39,6 +39,9 @@ fn job<R>(f: impl FnOnce(&mut Option<Job>) -> R) -> R { JOB.with(|j| f(&mut j.bo
 
 /// Whether Claude is still working on one.
 pub fn is_running() -> bool { job(|j| j.as_ref().is_some_and(|j| j.result.is_none())) }
+
+/// Win+Ctrl was pressed: the letter is most likely P, so get ready for it.
+pub unsafe fn prepare() { provider::prepare(REFINE_PROMPT, &app_context(GetForegroundWindow())); }
 
 /// The letter after Win+Ctrl was pressed.
 pub unsafe fn on_hotkey(action: Action) {
@@ -145,6 +148,7 @@ pub unsafe fn on_result(id: u64, result: Result<String, String>) {
         Err(e) => {
             job(|j| *j = None);
             tray::set_tip(&format!("Refine: {}", e.chars().take(100).collect::<String>()));
+            tray::notify("No answer", &provider::clip(&e));
             dot_show(Dot::Error);
         }
         Ok(t) => {

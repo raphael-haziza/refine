@@ -208,7 +208,7 @@ pub unsafe fn clipboard_set_text(hwnd: HWND, text: &str) -> bool {
     true
 }
 
-unsafe fn clipboard_text(hwnd: HWND) -> Option<String> {
+pub unsafe fn clipboard_text(hwnd: HWND) -> Option<String> {
     if !open_clipboard(hwnd) { return None; }
     let h = GetClipboardData(CF_UNICODETEXT);
     let mut out = None;

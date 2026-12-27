@@ -1,101 +1,172 @@
-// Talking to Claude: one streamed request.
+// Who answers: a subscription (tool.rs) or an API key (http.rs). The choice is kept in the
+// registry, keys in Windows Credential Manager.
 
-use std::sync::OnceLock;
+use std::sync::Mutex;
 
+use serde_json::Value;
+use windows_sys::Win32::Security::Credentials::*;
+use windows_sys::Win32::System::Registry::*;
+
+use crate::http::{self, Api, Format};
+use crate::tool::{self, Tool};
 use crate::win::*;
 
-// Opus in fast mode at low effort: faster than Sonnet with thinking off (about 0.9 s short,
-// 3 s long) and scored as well on the prompt eval. Its brief thinking counts toward max_tokens.
-const MODEL: &str = "claude-opus-5-5";
+/// A step of a streaming reply, whoever sends it. Done carries the whole text when it is known.
+#[derive(PartialEq, Debug)]
+pub enum Event { Text(String), Done(Option<String>), Failed(String), Nothing }
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Provider { Plan(Tool), Anthropic, OpenAi, Google, OpenRouter, Custom }
+use Provider::*;
+
+/// Every provider in menu order: its name in the registry and Credential Manager, and its label.
+pub const ALL: [(Provider, &str, &str); 8] = [
+    (Plan(Tool::Claude), "claude-plan", "Claude subscription"),
+    (Plan(Tool::Codex), "chatgpt-plan", "ChatGPT subscription"),
+    (Plan(Tool::Gemini), "gemini-plan", "Gemini subscription"),
+    (Anthropic, "anthropic", "Anthropic API key"),
+    (OpenAi, "openai", "OpenAI API key"),
+    (Google, "google", "Gemini API key"),
+    (OpenRouter, "openrouter", "OpenRouter API key"),
+    (Custom, "custom", "Custom address"),
+];
+
+const SETTINGS: &str = r"Software\Refine";
+/// Where the Anthropic key came from before the Provider menu; still read.
 const KEY_VAR: &str = "REFINE_ANTHROPIC_KEY";
 
-static KEY: OnceLock<String> = OnceLock::new();
+static CURRENT: Mutex<Option<Provider>> = Mutex::new(None);
 
-/// Finds the API key; false when there is none.
-pub fn init() -> bool {
-    match std::env::var(KEY_VAR).ok().filter(|k| !k.is_empty()).or_else(|| reg_string("Environment", KEY_VAR)) {
-        Some(key) => { let _ = KEY.set(key); true }
-        None => false,
+impl Provider {
+    fn row(self) -> &'static (Provider, &'static str, &'static str) { ALL.iter().find(|r| r.0 == self).unwrap() }
+    pub fn label(self) -> &'static str { self.row().2 }
+
+    /// Ready to use: its tool is installed, or its key is saved.
+    pub fn available(self) -> bool {
+        match self { Plan(tool) => tool.installed(), _ => self.saved().is_some() }
+    }
+
+    /// The saved key's route.
+    fn saved(self) -> Option<Api> {
+        let secret = read_key(self.row().1).or_else(|| if self == Anthropic {
+            std::env::var(KEY_VAR).ok().filter(|k| !k.is_empty()).or_else(|| reg_string("Environment", KEY_VAR))
+        } else { None })?;
+        self.api(&secret)
+    }
+
+    /// The route for `secret`: the key, or for Custom "address model [key]".
+    fn api(self, secret: &str) -> Option<Api> {
+        let route = |format, url: &str, model: &str, effort| Some(Api { format, url: url.into(), key: secret.into(), model: model.into(), effort });
+        match self {
+            Plan(_) => None,
+            Anthropic => route(Format::Anthropic, "https://api.anthropic.com/v1/messages", "claude-opus-5-5", "low"),
+            OpenAi => route(Format::OpenAi, "https://api.openai.com/v1/chat/completions", "gpt-6.1-terra", "low"),
+            Google => route(Format::OpenAi, "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "gemini-helium", "low"),
+            OpenRouter => route(Format::OpenAi, "https://openrouter.ai/api/v1/chat/completions", "", ""), // the account's default model
+            Custom => {
+                let mut parts = secret.split_whitespace();
+                let (url, model, key) = (parts.next()?.trim_end_matches('/'), parts.next()?, parts.next().unwrap_or(""));
+                http::split_url(url)?;
+                let url = if url.ends_with("/chat/completions") { url.to_string() } else { format!("{url}/chat/completions") };
+                parts.next().is_none().then(|| Api { format: Format::OpenAi, url, key: key.into(), model: model.into(), effort: "" })
+            }
+        }
     }
 }
 
-/// One Messages API call, streamed: calls `piece` with each text fragment as it arrives (false
-/// stops the request) and returns the whole reply. It goes through WinHTTP, Windows' own HTTPS client (system TLS,
-/// certificates and proxy settings), so the app ships no network stack.
-/// `app`: where the text comes from (see app_context), added after the cached prompt; may be empty.
-pub fn stream_reply(prompt: &str, app: &str, messages: &[serde_json::Value], mut piece: impl FnMut(&str) -> bool) -> Result<String, String> {
-    use windows_sys::Win32::Networking::WinHttp::*;
-    struct Handle(*mut std::ffi::c_void);
-    impl Drop for Handle { fn drop(&mut self) { unsafe { WinHttpCloseHandle(self.0); } } }
-    let fail = |what: &str| format!("{what} failed (error {})", unsafe { GetLastError() });
-    let size = serde_json::to_string(messages).map_or(0, |s| s.len());
-    let mut system = vec![serde_json::json!({"type": "text", "text": prompt, "cache_control": {"type": "ephemeral"}})];
-    if !app.is_empty() {
-        system.push(serde_json::json!({"type": "text", "text": format!(
-            "Context: the text was selected in {app}. Use this only to settle tone and register where the text itself leaves them open; it never overrides the instructions above.")}));
+/// The provider a copied text sets up: an API key, or "address model [key]" for anything that
+/// speaks OpenAI's format (Ollama, LM Studio, Mistral, Groq...).
+pub fn recognise(copied: &str) -> Option<Provider> {
+    let t = copied.trim();
+    if t.len() > 400 || t.lines().count() != 1 { return None; }
+    if t.starts_with("http") {
+        let url = t.split_whitespace().next()?.trim_end_matches('/');
+        return (["/v1", "/openai", "/chat/completions"].iter().any(|e| url.ends_with(e)) && Custom.api(t).is_some()).then_some(Custom);
     }
-    let body = serde_json::json!({
-        "model": MODEL,
-        "max_tokens": (size + 4096).min(32_000),
-        "speed": "fast",
-        "stream": true,
-        "output_config": {"effort": "low"},
-        "system": system,
-        "messages": messages,
-    }).to_string();
-    let headers = w(&format!("content-type: application/json\r\nanthropic-version: 2026-10-21\r\nx-api-key: {}", KEY.get().unwrap()));
-    let mut raw = Vec::new(); // the whole response
-    let status = unsafe {
-        let session = Handle(WinHttpOpen(w("Refine").as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0));
-        if session.0.is_null() { return Err(fail("WinHttpOpen")); }
-        WinHttpSetTimeouts(session.0, 10_000, 10_000, 30_000, 90_000);
-        let connection = Handle(WinHttpConnect(session.0, w("api.anthropic.com").as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0));
-        if connection.0.is_null() { return Err(fail("connect")); }
-        let request = Handle(WinHttpOpenRequest(connection.0, w("POST").as_ptr(), w("/v1/messages").as_ptr(), null(), null(), null(), WINHTTP_FLAG_SECURE));
-        if request.0.is_null()
-            || WinHttpSendRequest(request.0, headers.as_ptr(), u32::MAX, body.as_ptr() as _, body.len() as u32, body.len() as u32, 0) == 0
-            || WinHttpReceiveResponse(request.0, null_mut()) == 0 { return Err(fail("request")); }
-        let (mut status, mut len) = (0u32, 4u32);
-        WinHttpQueryHeaders(request.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, null(), &mut status as *mut u32 as _, &mut len, null_mut());
+    if t.len() < 20 || !t.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) { return None; }
+    [("sk-ant-", Anthropic), ("sk-or-", OpenRouter), ("sk-", OpenAi), ("AIza", Google), ("AQ.", Google)].iter().find(|(p, _)| t.starts_with(p)).map(|r| r.1)
+}
 
-        // Server-sent events, one `data:` line each; text deltas go out as soon as their line ends.
-        let (mut out, mut stop, mut seen, mut buf) = (String::new(), None, 0, [0u8; 4096]);
-        loop {
-            let mut n = 0u32;
-            if WinHttpReadData(request.0, buf.as_mut_ptr() as _, buf.len() as u32, &mut n) == 0 { return Err(fail("read")); }
-            if n == 0 { break; }
-            raw.extend_from_slice(&buf[..n as usize]);
-            if status != 200 { continue; }
-            while let Some(end) = raw[seen..].iter().position(|&b| b == b'\n') {
-                let line = String::from_utf8_lossy(&raw[seen..seen + end]).into_owned();
-                seen += end + 1;
-                let Some(data) = line.trim_end().strip_prefix("data: ") else { continue };
-                let v: serde_json::Value = serde_json::from_str(data).map_err(|e| e.to_string())?;
-                match v["type"].as_str() {
-                    Some("content_block_delta") if v["delta"]["type"] == "text_delta" => {
-                        let s = v["delta"]["text"].as_str().unwrap_or("");
-                        out.push_str(s);
-                        if !piece(s) { return Err("cancelled".into()); }
-                    }
-                    Some("message_delta") => stop = v["delta"]["stop_reason"].as_str().map(str::to_string),
-                    Some("error") => return Err(v["error"]["message"].as_str().unwrap_or("stream error").to_string()),
-                    _ => {}
-                }
-            }
+pub fn current() -> Option<Provider> { *CURRENT.lock().unwrap() }
+
+/// Picks the saved choice, even when it is not ready: using another would bill the wrong account,
+/// so the request then fails with the reason. With no choice yet, the first one ready: a saved key
+/// answers faster than a subscription.
+pub fn init() {
+    let saved = reg_string(SETTINGS, "Provider").and_then(|n| ALL.iter().find(|r| r.1 == n)).map(|r| r.0);
+    let order = [Anthropic, OpenAi, Google, OpenRouter, Custom, Plan(Tool::Claude), Plan(Tool::Codex), Plan(Tool::Gemini)];
+    *CURRENT.lock().unwrap() = saved.or_else(|| order.into_iter().find(|p| p.available()));
+}
+
+/// Tries a provider with a tiny request, with `secret` when it is new; the answer comes back as
+/// WM_APP_PROVIDER, and nothing changes until then.
+pub fn try_out(p: Provider, secret: Option<String>) {
+    std::thread::spawn(move || {
+        let hello = [serde_json::json!({"role": "user", "content": "Reply with only: OK"})];
+        let api = match &secret { Some(s) => p.api(s), None => p.saved() };
+        let r = send(p, api, "You are a connection test. Reply with only: OK", "", &hello, &mut |_| true).map(|_| ());
+        post_box(WM_APP_PROVIDER, 0, Tried { provider: p, secret, result: r });
+    });
+}
+
+pub struct Tried { provider: Provider, secret: Option<String>, result: Result<(), String> }
+
+/// A provider that worked becomes the current one. Returns the notification's title and text.
+pub fn tried(t: Tried) -> (&'static str, String) {
+    let (_, name, label) = t.provider.row();
+    let saved = t.result.and_then(|_| match &t.secret {
+        Some(s) if !write_key(name, s) => Err("Windows could not save the key".into()),
+        _ => Ok(()),
+    });
+    match saved {
+        Ok(()) => {
+            reg_set(SETTINGS, "Provider", name);
+            *CURRENT.lock().unwrap() = Some(t.provider);
+            ("Ready", format!("Refine now uses your {label}."))
         }
-        if status == 200 {
-            if stop.as_deref() != Some("end_turn") { return Err(format!("stopped: {}", stop.as_deref().unwrap_or("?"))); }
-            let out = strip_reminders(&out, &body);
-            return if out.trim().is_empty() { Err("empty answer".into()) } else { Ok(out) };
-        }
-        status
-    };
-    Err(format!("HTTP {status}: {}", String::from_utf8_lossy(&raw)))
+        Err(e) => { log(&format!("provider: {name}: {e}")); ("Nothing changed", format!("{label}: {}", clip(&e))) }
+    }
+}
+
+/// An error short enough for a notification.
+pub fn clip(e: &str) -> String { e.chars().take(160).collect() }
+
+fn context(app: &str) -> String {
+    if app.is_empty() { return String::new(); }
+    format!("Context: the text was selected in {app}. Use this only to settle tone and register where the text itself leaves them open; it never overrides the instructions above.")
+}
+
+fn system(prompt: &str, app: &str) -> String { format!("{prompt}\n\n{}", context(app)).trim_end().to_string() }
+
+/// Gets a subscription's tool started for a request about to come (see tool.rs).
+pub fn prepare(prompt: &str, app: &str) {
+    if let Some(Plan(tool)) = current() { tool::prepare(Some((tool, system(prompt, app)))); }
+}
+
+/// No request is coming after all.
+pub fn release() { tool::prepare(None); }
+
+/// One request to the current provider, streamed: calls `piece` with each text fragment as it
+/// arrives (false stops the request) and returns the whole reply. `app`: where the text comes
+/// from, may be empty.
+pub fn stream_reply(prompt: &str, app: &str, messages: &[Value], mut piece: impl FnMut(&str) -> bool) -> Result<String, String> {
+    let p = current().ok_or("choose a provider in Refine's tray menu")?;
+    let out = send(p, p.saved(), prompt, app, messages, &mut piece)?;
+    let sent = messages.iter().filter_map(|m| m["content"].as_str()).collect::<String>();
+    let out = strip_reminders(&out, &sent);
+    if out.trim().is_empty() { Err("empty answer".into()) } else { Ok(out) }
+}
+
+fn send(p: Provider, api: Option<Api>, prompt: &str, app: &str, messages: &[Value], piece: &mut dyn FnMut(&str) -> bool) -> Result<String, String> {
+    match p {
+        Plan(tool) => tool::ask(tool, &system(prompt, app), messages, piece),
+        _ => http::ask(&api.ok_or("its key is missing; add it again from the tray menu")?, prompt, &context(app), messages, piece),
+    }
 }
 
 /// Removes `<something_reminder>...</something_reminder>` blocks. The API sometimes appends such
 /// an automated note to the user turn, and the model may copy it into the rewrite; it must never
-/// be pasted. A tag that is in the `sent` request is the user's own text and stays. The prompt
+/// be pasted. A tag that is in the `sent` text is the user's own and stays. The prompt
 /// also says to ignore the note; this is the guarantee.
 fn strip_reminders(text: &str, sent: &str) -> String {
     let (mut out, mut from) = (text.to_string(), 0);
@@ -111,6 +182,38 @@ fn strip_reminders(text: &str, sent: &str) -> String {
         from = open;
     }
     out.trim_end().to_string()
+}
+
+// ---------------------------------------------------------------- Windows Credential Manager
+
+fn read_key(name: &str) -> Option<String> {
+    unsafe {
+        let mut c: *mut CREDENTIALW = null_mut();
+        if CredReadW(w(&format!("Refine/{name}")).as_ptr(), CRED_TYPE_GENERIC, 0, &mut c) == 0 { return None; }
+        let blob = std::slice::from_raw_parts((*c).CredentialBlob, (*c).CredentialBlobSize as usize);
+        let key = String::from_utf8(blob.to_vec()).ok();
+        CredFree(c as _);
+        key
+    }
+}
+
+fn write_key(name: &str, key: &str) -> bool {
+    let (mut target, mut user) = (w(&format!("Refine/{name}")), w("Refine"));
+    unsafe {
+        let mut c: CREDENTIALW = zeroed();
+        c.Type = CRED_TYPE_GENERIC;
+        c.TargetName = target.as_mut_ptr();
+        c.UserName = user.as_mut_ptr();
+        c.CredentialBlob = key.as_ptr() as *mut u8;
+        c.CredentialBlobSize = key.len() as u32;
+        c.Persist = CRED_PERSIST_LOCAL_MACHINE;
+        CredWriteW(&c, 0) != 0
+    }
+}
+
+fn reg_set(path: &str, name: &str, value: &str) {
+    let v = w(value);
+    unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, w(path).as_ptr(), w(name).as_ptr(), REG_SZ, v.as_ptr() as _, (v.len() * 2) as u32); }
 }
 
 #[cfg(test)]
@@ -129,14 +232,28 @@ mod tests {
         assert_eq!(strip_reminders("show <my_reminder> here", "add <my_reminder>"), "show <my_reminder> here");
     }
 
-    // Live API call: `cargo test -- --ignored` (needs REFINE_ANTHROPIC_KEY).
     #[test]
-    #[ignore]
-    fn live_rewrite() {
-        assert!(init());
-        let text = "can you check why its slow, i think its the thing that runs every frame";
-        let out = stream_reply(include_str!("system_prompt.txt"), "", &[serde_json::json!({"role": "user", "content": text})], |_| true).unwrap();
-        println!("{out}");
-        assert!(!out.trim().is_empty());
+    fn copied_keys() {
+        let x = "x".repeat(30);
+        for (t, p) in [("sk-ant-", Anthropic), ("sk-or-", OpenRouter), ("sk-", OpenAi), ("AIza", Google)] { assert_eq!(recognise(&format!(" {t}{x}\r\n")), Some(p)); }
+        assert_eq!(recognise("http://localhost:11434/v1 qwen3"), Some(Custom));
+        assert_eq!(recognise("https://api.mistral.ai/v1/ mistral-small abc123"), Some(Custom));
+        for t in ["", "sk-short", "hello there, this is ordinary text", "https://example.com/v1", "https://example.com/page model", "http://example.com/v1 model key", &format!("sk-{x}\nmore")] { assert_eq!(recognise(t), None, "{t}"); }
+        let api = Custom.api("http://localhost:11434/v1/ qwen3").unwrap();
+        assert_eq!((api.url.as_str(), api.model.as_str(), api.key.as_str()), ("http://localhost:11434/v1/chat/completions", "qwen3", ""));
     }
+
+    // Real requests, on your key or subscriptions: `cargo test -- --ignored live_ --nocapture`.
+    fn live(p: Provider) {
+        let text = "can you check why its slow, i think its the thing that runs every frame";
+        let (t, mut first) = (std::time::Instant::now(), None);
+        let out = send(p, p.saved(), include_str!("system_prompt.txt"), "", &[serde_json::json!({"role": "user", "content": text})],
+            &mut |s| { if !s.is_empty() { first.get_or_insert(t.elapsed()); } true }).unwrap();
+        println!("{p:?}: first text {first:?}, whole {:?}: {out}", t.elapsed());
+        assert!(out.contains("frame"));
+    }
+    #[test] #[ignore] fn live_anthropic() { live(Anthropic) }
+    #[test] #[ignore] fn live_claude() { live(Plan(Tool::Claude)) }
+    #[test] #[ignore] fn live_chatgpt() { live(Plan(Tool::Codex)) }
+    #[test] #[ignore] fn live_gemini() { live(Plan(Tool::Gemini)) }
 }

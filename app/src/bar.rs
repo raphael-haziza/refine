@@ -23,7 +23,7 @@ use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWi
 use crate::clipboard::wait;
 use crate::indicator::*;
 use crate::job::{begin_job, post_result, undo_last, LAST};
-use crate::provider::stream_reply;
+use crate::provider::{self, stream_reply};
 use crate::tray::make_icon;
 use crate::win::*;
 
@@ -98,6 +98,9 @@ struct Colors { bg: u32, text: u32, muted: u32, border: u32, answer: u32, rule: 
 thread_local! { static BAR: RefCell<Option<Bar>> = const { RefCell::new(None) }; }
 
 fn bar<R>(f: impl FnOnce(&mut Bar) -> R) -> Option<R> { BAR.with(|b| b.borrow_mut().as_mut().map(f)) }
+
+/// Gets the provider ready for the next message.
+fn prepare() { if let Some(app) = bar(|b| b.pending.as_ref().map(|p| p.app.clone())).flatten() { provider::prepare(PROMPT, &app); } }
 
 pub fn stop_stream() { LIVE_STREAM.store(0, Ordering::SeqCst); }
 
@@ -242,7 +245,7 @@ pub unsafe fn open(pending: Pending, demo: Option<&str>) {
         x, y, w: width, h: height, hf: height as f32, bottom: wa.bottom - 8, morphing: false, settling: false,
         chip, icon, now: (x, y), dots: icon, edit_at, glyph, glyph_px, closing: false,
         history: Vec::new(), stream: 0, out: String::new(), apply: None, failed: false, finished: None,
-        placeholder: if pending.core.is_empty() { "What should Claude write?" } else { "Describe the change" },
+        placeholder: if pending.core.is_empty() { "What should I write?" } else { "Describe the change" },
         pending: Some(pending),
     }));
     bar(|b| { b.h = heights(b).2; b.hf = b.h as f32; });
@@ -266,6 +269,7 @@ pub unsafe fn open(pending: Pending, demo: Option<&str>) {
         ShowWindow(hwnd, SW_SHOW);
         focus();
     }
+    prepare(); // while the instruction is being typed
     dot_hide(); // the bar now stands where the chip was, drawn the same
     bar(|b| b.morphing = true);
     if !morph(hwnd, true) { return; } // closed while it was opening
@@ -364,7 +368,7 @@ pub unsafe fn chip(i: usize) {
                 b.chips.retain(|c| c.0 != Chip::New);
                 b.hover = None;
                 b.answer_lines = 0;
-                b.placeholder = if b.pending.as_ref().is_some_and(|p| p.core.is_empty()) { "What should Claude write?" } else { "Describe the change" };
+                b.placeholder = if b.pending.as_ref().is_some_and(|p| p.core.is_empty()) { "What should I write?" } else { "Describe the change" };
                 (b.answer, b.edit)
             }) else { return };
             stop_stream();
@@ -476,6 +480,7 @@ unsafe fn close(job: bool) -> Option<(Pending, Option<Result<String, String>>)> 
     // question; an edit still arriving is added by finish_apply once it is whole.
     if !job {
         stop_stream();
+        provider::release();
         if b.history.last().is_some_and(|m| m["role"] == "user") { b.history.pop(); }
     }
     if !b.history.is_empty() {
@@ -654,10 +659,11 @@ pub unsafe fn end(stream: u64, r: Result<String, String>) {
                 None => {}
             }
             bar(|b| { b.history.push(serde_json::json!({"role": "assistant", "content": full})); b.stream = 0; });
+            prepare();
         }
         Err(e) => {
             bar(|b| { b.history.pop(); b.stream = 0; b.failed = true; });
-            show_answer(answer, &format!("Couldn't reach Claude ({})", e.chars().take(80).collect::<String>()));
+            show_answer(answer, &format!("No answer ({})", e.chars().take(80).collect::<String>()));
         }
     }
 }
