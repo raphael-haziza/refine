@@ -1,0 +1,500 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Refine, a prompt sharpener for Windows</title>
+<meta name="description" content="Refine sharpens your AI prompts right where you type them, in any Windows app. It asks when something is missing, and fills in what you leave in [brackets].">
+<meta name="theme-color" content="#000000">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cstyle%3Ecircle%7Bfill:%2316181b%7D@media(prefers-color-scheme:dark)%7Bcircle%7Bfill:%23dde2ea%7D%7D%3C/style%3E%3Ccircle cx='18' cy='18' r='10'/%3E%3Ccircle cx='46' cy='18' r='10'/%3E%3Ccircle cx='18' cy='46' r='10'/%3E%3Ccircle cx='46' cy='46' r='10'/%3E%3C/svg%3E">
+<style>
+/* The palette is the app's own (indicator.rs): two inks, and green only for the dot that says "done". */
+@property --bg{syntax:"<color>";inherits:true;initial-value:#000}
+@property --ink{syntax:"<color>";inherits:true;initial-value:#dde2ea}
+@property --dim{syntax:"<color>";inherits:true;initial-value:#8b929d}
+@property --sel{syntax:"<color>";inherits:true;initial-value:transparent}
+:root{--pad:max(24px,calc((100vw - 1080px)/2));--display:"Segoe UI Variable Display","Segoe UI",system-ui,sans-serif;--mono:"Cascadia Mono",ui-monospace,Consolas,monospace;
+transition:--bg .9s cubic-bezier(.4,0,.2,1),--ink .9s cubic-bezier(.4,0,.2,1),--dim .9s cubic-bezier(.4,0,.2,1);background:var(--bg);color:var(--ink);scroll-behavior:smooth;scrollbar-color:var(--dim) var(--bg)}
+/* One ground for the whole page: like the dots, it eases to the light or dark of where you are. */
+:root.light{--bg:#fff;--ink:#16181b;--dim:#666c75}
+*{box-sizing:border-box;margin:0;min-width:0}
+body{font:400 18px/1.55 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;overflow-x:clip;-webkit-font-smoothing:antialiased}
+section{padding:clamp(96px,17vh,190px) var(--pad)}
+::selection{background:color-mix(in srgb,var(--ink) 22%,transparent)}
+a{color:inherit;text-underline-offset:.2em;text-decoration-thickness:1px}
+a:hover{text-decoration-thickness:2px}
+:focus-visible{outline:2px solid currentColor;outline-offset:4px;border-radius:4px}
+h1,h2,.stage,.planets,.words{font-family:var(--display)}
+h1,h2{font-weight:500;letter-spacing:-.03em;text-wrap:balance}
+h2{font-size:clamp(30px,3.4vw,44px);line-height:1.1}
+h2+p{max-width:62ch;margin-top:16px;color:var(--dim)}
+p{max-width:54ch;text-wrap:pretty}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+canvas{position:absolute;pointer-events:none}
+
+kbd{font:inherit}
+.key{display:inline-flex;align-items:center;justify-content:center;min-width:44px;height:44px;padding:0 13px;border-radius:10px;background:var(--ink);color:var(--bg);font-weight:500;line-height:1}
+.keys{display:flex;flex-wrap:wrap;gap:12px 26px}
+.keys button{display:flex;align-items:center;gap:11px;padding:0;border:0;background:none;color:inherit;font:inherit;font-size:17px;cursor:pointer;border-radius:10px;transition:opacity .35s}
+.keys .key{transition:transform .2s}
+.keys button:active .key{transform:translateY(2px)}
+.keys button:hover span{text-decoration:underline;text-underline-offset:.25em}
+.keys button[aria-disabled=true]{opacity:.3;cursor:default}
+.keys button[aria-disabled=true] span{text-decoration:none}
+.keys button[aria-disabled=true] .key{transform:none}
+
+header{position:absolute;inset:0 0 auto;z-index:1;display:flex;align-items:center;justify-content:space-between;padding:24px var(--pad)}
+header a{display:inline-flex;align-items:center;gap:12px;min-height:44px;text-decoration:none}
+header a:hover{text-decoration:underline}
+header nav{display:flex;gap:28px}
+.name{font-weight:500;font-size:20px}
+.name svg{width:20px;fill:currentColor}
+
+/* A text that can be a draft or its rewrite. Both take their place, so nothing below moves. */
+.text{position:relative;display:grid}
+.text>*{grid-area:1/1;text-wrap:balance}
+.text>i{visibility:hidden;font-style:normal}
+.live{position:relative;transition:color .5s,--sel .5s}
+.live>span{background:linear-gradient(var(--sel),var(--sel)) center/100% var(--row) no-repeat;-webkit-box-decoration-break:clone;box-decoration-break:clone}
+.live b{display:inline-block;font-weight:inherit;white-space:pre}
+.live .tail{white-space:nowrap}
+.end{display:inline-block;width:.5em;height:0}
+.draft{color:var(--dim)}
+.picked{--sel:color-mix(in srgb,var(--ink) 17%,transparent)}
+
+.hero{position:relative;min-height:100svh;display:flex;flex-direction:column;justify-content:center;gap:44px}
+.hero h1{font-size:clamp(42px,6.9vw,88px);line-height:1.1;letter-spacing:-.04em;--row:1.1em}
+.hero canvas{inset:0}
+.stop{display:inline-block;width:.2em;height:.2em;margin-left:.03em;border-radius:50%;background:#59b878}
+.act{display:flex;flex-wrap:wrap;align-items:center;gap:24px 40px}
+.button{display:inline-flex;align-items:center;min-height:52px;padding:0 26px;border-radius:26px;background:var(--ink);color:var(--bg);font-weight:500;text-decoration:none;transition:opacity .25s}
+.button:hover{opacity:.86}
+.hero .small{color:var(--dim);margin-top:-20px;font-size:16px}
+
+.stage{--row:1.25em;position:relative;margin-top:clamp(48px,8vh,80px);font-size:clamp(25px,3.1vw,40px);line-height:1.25;letter-spacing:-.02em}
+.stage p{max-width:none}
+.line{position:relative;margin-top:28px;letter-spacing:0}
+.line input{position:absolute;inset:-12px 0;width:100%;height:calc(100% + 24px);opacity:0;border:0;font:16px var(--mono);cursor:text}
+.line input[readonly]{pointer-events:none}
+.note{max-width:none;color:var(--dim);font-size:15px;margin-top:22px}
+
+.planets{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:40px clamp(40px,9vw,130px);margin-top:clamp(48px,8vh,80px);font-size:clamp(25px,3.1vw,40px);line-height:1.25;letter-spacing:-.02em}
+.planets p{color:var(--dim)}
+.planets b{font-weight:inherit;color:var(--ink)}
+.planets ol{position:relative;list-style:none;padding:.5em 1.2em;font-size:.68em;line-height:1.45;letter-spacing:-.01em}
+.planets ol::before,.planets ol::after{content:"";position:absolute;inset-block:0;width:.5em;border:2px solid currentColor}
+.planets ol::before{left:0;border-right:0}
+.planets ol::after{right:0;border-left:0}
+
+.words{margin-top:clamp(40px,7vh,72px);display:grid;gap:26px;font-size:clamp(20px,2vw,26px);line-height:1.35;letter-spacing:-.01em}
+.words div{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:4px 48px;align-items:baseline}
+.words dt{color:var(--dim)}
+
+.board{container-type:inline-size;margin:clamp(48px,8vh,80px) 0 56px}
+.row{display:flex;height:calc(100cqw/15);--u:calc(100cqw/15)}
+.row i{flex:none;width:calc(var(--w,1)*var(--u));display:grid;place-items:center}
+.row i::before{content:"";height:calc(var(--u)*.11);width:calc((var(--w,1) - 1)*var(--u) + var(--u)*.11);border-radius:9px;background:var(--dim);opacity:.5}
+.row .gap::before,.row .on::before{display:none}
+.row .on{padding:calc(var(--u)*.07);font-style:normal}
+.row .on b{width:100%;height:100%;display:grid;place-items:center;border-radius:calc(var(--u)*.18);background:var(--ink);color:var(--bg);font-weight:500;font-size:clamp(11px,1.9cqw,20px)}
+.steps{display:flex;flex-wrap:wrap;gap:16px 44px;padding:0;list-style:none}
+.steps li{display:flex;align-items:center;gap:12px}
+.steps span+.key{margin-left:-4px}
+
+.setup .button{margin-top:32px}
+.who{margin-top:clamp(48px,8vh,80px);max-width:720px}
+.who summary{display:flex;align-items:center;justify-content:space-between;gap:24px;min-height:60px;font:500 21px/1.3 var(--display);cursor:pointer;list-style:none}
+.who summary::-webkit-details-marker{display:none}
+.who summary::after{content:"";flex:none;width:7px;height:7px;border-radius:50%;background:var(--dim);transition:transform .35s cubic-bezier(.2,.8,.2,1),background .35s}
+.who summary:hover::after,.who [open] summary::after{background:var(--ink);transform:scale(1.7)}
+.who p{color:var(--dim);padding:0 0 22px}
+.who code{font:15px var(--mono);overflow-wrap:anywhere}
+.who details::details-content{height:0;overflow:clip;opacity:0;transition:height .4s cubic-bezier(.2,.8,.2,1),opacity .3s,content-visibility .4s allow-discrete}
+.who details[open]::details-content{height:auto;opacity:1}
+:root{interpolate-size:allow-keywords}
+
+@media(max-width:760px){
+body{font-size:17px}
+.planets,.words div{grid-template-columns:minmax(0,1fr);justify-items:start}
+.hero{gap:36px}
+.steps{display:grid}
+}
+@media(prefers-reduced-motion:reduce){:root{scroll-behavior:auto}*,:root,::before,::after,::details-content{transition:none!important}}
+</style>
+</head>
+<body>
+
+<header>
+  <a class="name" href="#top"><svg viewBox="0 0 64 64" aria-hidden="true"><circle cx="16" cy="16" r="11"/><circle cx="48" cy="16" r="11"/><circle cx="16" cy="48" r="11"/><circle cx="48" cy="48" r="11"/></svg>Refine</a>
+  <nav aria-label="Main"><a href="#setup">Setup</a><a href="https://github.com/raphael-haziza/refine">GitHub</a></nav>
+</header>
+
+<main id="top">
+<section class="hero">
+  <h1 id="title">Refine your AI prompts right where you type them<span class="stop"></span></h1>
+  <div class="act">
+    <a class="button" href="https://github.com/raphael-haziza/refine/releases/latest/download/refine.exe">Download refine.exe</a>
+    <div class="keys" id="heroKeys" hidden>
+      <button type="button" id="heroP"><kbd class="key">P</kbd><span>Sharpen</span></button>
+      <button type="button" id="heroZ"><kbd class="key">Z</kbd><span>Undo</span></button>
+    </div>
+  </div>
+  <p class="small">Works in any Windows app. Under 1 MB, nothing to install.</p>
+</section>
+
+<section class="light">
+  <h2>It asks before it guesses</h2>
+  <p>If the answer isn’t already in your window, you get one short question.</p>
+  <div class="stage" id="stage">
+    <p id="prompt">make it faster, it takes ages when i open it</p>
+    <form class="line" id="line"><input id="answer" aria-label="What is slow to open?" maxlength="60" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="done" readonly></form>
+  </div>
+  <div class="keys" id="askKeys" hidden>
+    <button type="button" id="askP"><kbd class="key">P</kbd><span>Sharpen</span></button>
+    <button type="button" id="askEnter"><kbd class="key">Enter</kbd><span>Answer</span></button>
+    <button type="button" id="askEsc"><kbd class="key">Esc</kbd><span>Cancel</span></button>
+    <button type="button" id="askZ"><kbd class="key">Z</kbd><span>Undo</span></button>
+  </div>
+  <p class="note" id="note" hidden>Try it. The rewrite here is written in advance; no AI runs on this page.</p>
+  <p class="sr" role="status" id="say"></p>
+</section>
+
+<section class="light">
+  <h2>Brackets are instructions</h2>
+  <p>Say what you need, and Refine writes it in place.</p>
+  <div class="planets">
+    <p>make a quiz about the solar system with all the planets <b>[list them in order from the sun]</b> and 3 questions for each</p>
+    <ol aria-label="What Refine writes there"><li>Mercury</li><li>Venus</li><li>Earth</li><li>Mars</li><li>Jupiter</li><li>Saturn</li><li>Uranus</li><li>Neptune</li></ol>
+  </div>
+  <p class="note">Filled from what the AI knows, without a web search, so check facts and figures.</p>
+</section>
+
+<section class="light">
+  <h2>It knows the word for it</h2>
+  <p>Your language stays the same.</p>
+  <dl class="words">
+    <div><dt>make it wait a bit before it searches</dt><dd>debounce it</dd></div>
+    <div lang="fr"><dt>quand je passe la souris dessus</dt><dd>dans une infobulle au survol de la souris</dd></div>
+    <div lang="es"><dt>te pregunte si estas seguro</dt><dd>aparezca un mensaje de confirmación</dd></div>
+  </dl>
+</section>
+
+<section>
+  <h2>Win + Ctrl, then a letter</h2>
+  <p>Select your text first. The dots appear under your pointer.</p>
+  <div class="board" id="board" aria-hidden="true"></div>
+  <ul class="steps">
+    <li><kbd class="key">P</kbd>sharpens and pastes</li>
+    <li><kbd class="key">Z</kbd>brings your words back</li>
+    <li><kbd class="key">Esc</kbd>cancels</li>
+  </ul>
+</section>
+
+<section class="setup" id="setup">
+  <h2>Run it, then pick who answers</h2>
+  <p>The file is not signed, so Windows may warn you the first time: choose More info, then Run anyway.</p>
+  <a class="button" href="https://github.com/raphael-haziza/refine/releases/latest/download/refine.exe">Download refine.exe</a>
+  <div class="who">
+    <details name="who"><summary>With an API key, the fastest</summary><p>Anthropic, OpenAI, Gemini or OpenRouter. Copy the key, click the tray icon, then Provider, and pick “Use the copied … API key”.</p></details>
+    <details name="who"><summary>With a subscription you have</summary><p>Claude, ChatGPT or Gemini. Install and sign in to <a href="https://code.claude.com">Claude Code</a>, <a href="https://developers.openai.com/codex">Codex</a> or <a href="https://antigravity.google">Antigravity CLI</a>, then pick it under Provider in the tray menu. That provider’s terms apply.</p></details>
+    <details name="who"><summary>With a local model</summary><p>Copy its address, model and key on one line, such as <code>http://localhost:11434/v1 qwen3</code>, then open Provider in the tray menu. Any address that speaks OpenAI’s format works.</p></details>
+    <details name="who"><summary>What leaves your computer</summary><p>The selected text goes to the provider you choose, with its window’s name and title. The window’s visible text goes too, but only when Refine would otherwise have to ask you; untick “Use window text” in the tray menu to prevent it. API keys are kept in Windows Credential Manager.</p></details>
+  </div>
+</section>
+</main>
+
+<script>
+{
+const $ = id => document.getElementById(id);
+const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+const wait = ms => new Promise(r => setTimeout(r, still ? 0 : ms));
+
+// ---- The dots: a port of the app's indicator.rs, same springs and same numbers.
+
+class Spring {
+  constructor(x = 0) { this.x = x; this.v = 0; }
+  to(target, speed, damping, dt) { // the exact solution, so the same at 60 and 240 Hz
+    if (still) { this.x = target; this.v = 0; return; }
+    const z = Math.min(damping, .999), wd = speed * Math.sqrt(1 - z * z), a = this.x - target, zw = z * speed;
+    const b = (this.v + zw * a) / wd, e = Math.exp(-zw * dt), s = Math.sin(wd * dt), c = Math.cos(wd * dt);
+    this.x = target + e * (a * c + b * s);
+    this.v = e * ((b * wd - zw * a) * c - (a * wd + zw * b) * s);
+  }
+}
+const smooth = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * t * (t * (t * 6 - 15) + 10); };
+const mix = (a, b, k) => a + (b - a) * k;
+const GRID = [[-1, -1], [1, -1], [1, 1], [-1, 1]], STACK = [-1.5, -.5, 1.5, .5];
+const PITCH = 3.25, RADIUS = 1.6, ROW = 22, GREEN = [89, 184, 120];
+
+class Stage {
+  // `home(state)`: where the dots belong, in the canvas's pixels. `keep`: the green dot stays.
+  constructor(canvas, { scale, home, width, keep }) {
+    Object.assign(this, { canvas, scale, home, width, keep, state: null, t: 0, letters: [], spots: [[0, 0]], asked: 0, caret: 0, text: '', edited: 0, picked: [0, 0], head: new Spring, written: false, on: false, last: 0 });
+    this.at = [new Spring, new Spring];
+    this.dots = GRID.map(() => ({ x: new Spring, y: new Spring, r: new Spring, a: new Spring }));
+    this.g = canvas.getContext('2d');
+    new IntersectionObserver(([e]) => { this.on = e.isIntersecting; this.wake(); }).observe(canvas);
+    new ResizeObserver(() => { if (this.text) this.layout(); this.wake(); }).observe(canvas);
+  }
+  wake() { this.until = this.t + 1.5; if (!this.raf) { this.last = 0; this.raf = requestAnimationFrame(t => this.frame(t)); } }
+  show(state) {
+    if (!this.state) { // from nothing: one point, which opens into the four dots
+      const [x, y] = this.home(state); this.at = [new Spring(x), new Spring(y)];
+      for (const d of this.dots) for (const k in d) d[k] = new Spring;
+    }
+    if (state === 'ask') { this.letters = []; this.text = ''; this.spots = [[0, 0]]; this.head = new Spring; this.written = false; }
+    this.state = state; this.t = 0; this.wake();
+  }
+  font() { return `${14 * this.scale()}px "Cascadia Mono", ui-monospace, Consolas, monospace`; }
+  layout() {
+    this.g.font = this.font();
+    const width = this.width(), at = []; let x = 0, row = 0, word = 0;
+    [...this.text].forEach((c, i) => {
+      const w = this.g.measureText(c).width;
+      if (c !== ' ' && x + w > width) {
+        const from = word < i && at[word][0] > 0 ? word : i;
+        x = 0; row++;
+        for (let k = from; k < i; k++) { at[k] = [x, row]; x += w; }
+      }
+      at.push([x, row]); x += w;
+      if (c === ' ') word = i + 1;
+    });
+    at.push([x, row]); this.spots = at;
+  }
+  line(question, answer, caret, picked) {
+    const s = this.scale(), text = question + '  ' + answer;
+    this.asked = question.length + 2; this.caret = caret; this.picked = picked;
+    if (text === this.text) { this.edited = 0; return this.wake(); }
+    const old = this.letters, a = [...this.text], b = [...text]; let same = 0, tail = 0;
+    while (same < a.length && same < b.length && a[same] === b[same]) same++;
+    while (tail < a.length - same && tail < b.length - same && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail++;
+    this.text = text; this.layout();
+    const fresh = b.slice(same, b.length - tail).map((ch, i) => { const [x, row] = this.spots[same + i]; return { ch, on: false, x: new Spring(x), y: new Spring((row * ROW + 5) * s), a: new Spring }; });
+    this.letters = [...old.slice(0, same), ...fresh, ...old.slice(old.length - tail, old.length)];
+    this.edited = 0; this.wake();
+  }
+  along(head) {
+    const i = Math.min(Math.max(0, head) | 0, this.spots.length - 1), a = this.spots[i], b = this.spots[Math.min(i + 1, this.spots.length - 1)];
+    return [a[1] === b[1] ? mix(a[0], b[0], Math.min(1, head - i)) : a[0], a[1] * ROW * this.scale()];
+  }
+  step(dt) {
+    this.t += dt; this.edited += dt; this.dt = dt;
+    const s = this.scale(), t = this.t, asking = this.state === 'ask', done = this.state === 'done';
+    const home = this.home(this.state); this.at.forEach((p, i) => p.to(home[i], 16, 1, dt));
+    const goal = asking ? this.asked + this.caret : 0;
+    if (asking && this.letters.length && Math.abs(this.head.x - goal) < .1) this.written = true;
+    this.head.to(goal, !asking ? 15 : this.written ? 90 : 11, 1, dt);
+    const left = Math.min(...this.dots.map(d => d.x.x)), row = Math.round(this.dots.reduce((n, d) => n + d.y.x, 0) / 4 / (ROW * s));
+    this.letters.forEach((l, i) => {
+      const [x, r] = this.spots[i], passed = r < row || r === row && left > x + 5 * s;
+      l.on = asking ? l.on || this.written || passed : l.on && passed;
+      l.a.to(l.on ? (i < this.asked ? .72 : 1) : 0, asking ? 20 : 34, 1, dt);
+      l.x.to(x, 34, 1, dt);
+      if (l.on || !asking) l.y.to(r * ROW * s, 24, .75, dt);
+    });
+    if (!asking && this.head.x < .05 && this.letters.every(l => l.a.x < .01)) { this.letters = []; this.text = ''; this.spots = [[0, 0]]; }
+
+    const [hx, hy] = this.along(this.head.x);
+    const merge = done ? smooth(0, .26, t) : 0, sn = Math.sin(merge * Math.PI * .75), cs = Math.cos(merge * Math.PI * .75);
+    const out = done && !this.keep ? smooth(.4, .7, t) : 0;
+    this.dots.forEach((d, i) => {
+      const [gx, gy] = GRID[i], p = PITCH * (1 - merge) * s;
+      let to = [hx + (gx * cs - gy * sn) * p, hy + (gx * sn + gy * cs) * p], r = .6, a = 0;
+      if (this.state === 'ready') { const b = .5 - .5 * Math.cos(2 * Math.PI * (t / 1.4 - i * .07)); r = RADIUS * (.92 + .16 * b); a = .42 + .45 * b; }
+      else if (this.state === 'working') { const lag = (((t / .86 * 4 - i) % 4) + 4) % 4, glow = Math.max(Math.exp(-1.7 * lag), smooth(3, 4, lag)); r = RADIUS * (.9 + .3 * glow); a = .26 + .74 * glow; }
+      else if (asking) { to = [hx + 3 * s, hy + STACK[i] * 4.2 * s]; r = 1.35; a = still ? 1 : .62 + .38 * Math.cos(2 * Math.PI * Math.max(0, this.edited - .5) / 1.5); }
+      else if (done) { r = i ? RADIUS * (1 - merge) : mix(RADIUS, 2.9, merge) * (1 - .7 * out); a = 1 - out; }
+      const speed = (done ? 46 : asking && this.written ? 64 : 34) - i * 2.5, give = asking || done ? .88 : .72;
+      d.x.to(to[0], speed, give, dt); d.y.to(to[1], speed, give, dt);
+      d.r.to(r * s, 26, .8, dt); d.a.to(a, done ? 60 : 26, 1, dt);
+    });
+    if (this.state === 'cancel' && t > .6 || done && !this.keep && t > .75) { this.state = null; this.letters = []; this.text = ''; }
+  }
+  frame(now) {
+    this.raf = 0;
+    const c = this.canvas, g = this.g, dpr = devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight, s = this.scale();
+    if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) { c.width = Math.round(w * dpr); c.height = Math.round(h * dpr); }
+    if (this.state) this.step(this.last ? Math.min(.05, (now - this.last) / 1000) : 0);
+    this.last = now;
+    g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, w, h);
+    if (!this.state) return;
+    const [ox, oy] = this.at.map(p => p.x), ink = getComputedStyle(document.documentElement).getPropertyValue('--ink').match(/[\d.]+/g).slice(0, 3).map(Number);
+    g.font = this.font(); g.textBaseline = 'middle'; g.fillStyle = `rgb(${ink})`;
+    this.letters.forEach((l, i) => {
+      if (l.a.x < .004) return;
+      const k = i - this.asked;
+      if (k >= this.picked[0] && k < this.picked[1]) { g.globalAlpha = .22; g.fillRect(ox + l.x.x, oy + l.y.x - 9 * s, g.measureText(l.ch).width, 18 * s); }
+      g.globalAlpha = Math.min(1, l.a.x); g.fillText(l.ch, ox + l.x.x, oy + l.y.x + s);
+    });
+    const k = this.state === 'done' ? smooth(.04, .26, this.t) : 0;
+    g.strokeStyle = `rgb(${ink.map((v, i) => mix(v, GREEN[i], k))})`; g.lineCap = 'round';
+    for (const d of [...this.dots].reverse()) {
+      const r = d.r.x, x = ox + d.x.x, y = oy + d.y.x;
+      if (r < .05) continue;
+      // Blurred along half a frame's path, as a camera would.
+      const bx = (this.at[0].v + d.x.v) * this.dt / 2, by = (this.at[1].v + d.y.v) * this.dt / 2;
+      g.globalAlpha = Math.min(1, Math.max(0, d.a.x)) * Math.PI * r / (Math.PI * r + 2 * Math.hypot(bx, by));
+      g.lineWidth = 2 * r; g.beginPath(); g.moveTo(x, y); g.lineTo(x - bx, y - by + .001); g.stroke();
+    }
+    g.globalAlpha = 1;
+    // Drawing stops off screen, and once the green dot has settled.
+    if (this.on && (this.state !== 'done' || !this.keep || this.t < this.until)) this.raf = requestAnimationFrame(t => this.frame(t));
+  }
+}
+
+// ---- A text that turns from draft to rewrite: words found in both glide to their new place.
+
+class Text {
+  constructor(el, versions) {
+    this.el = el; el.classList.add('text');
+    el.replaceChildren(...versions.map(v => Object.assign(document.createElement('i'), { ariaHidden: 'true' })), Object.assign(document.createElement('span'), { className: 'live' }));
+    versions.forEach((v, i) => this.fill(el.children[i], v));
+    this.live = el.lastChild;
+  }
+  fill(into, words) {
+    const pick = document.createElement('span'), list = words.split(' ');
+    into.replaceChildren(pick);
+    list.forEach((w, i) => {
+      const b = document.createElement('b'); b.textContent = w; b.dataset.w = w.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+      if (i < list.length - 1) return pick.append(b, ' ');
+      const tail = document.createElement('span'), end = document.createElement('span');
+      tail.className = 'tail'; end.className = 'end'; tail.append(b, end); pick.append(tail);
+    });
+    return pick;
+  }
+  set(words, { draft, picked, move } = {}) {
+    const from = {};
+    for (const b of this.live.querySelectorAll('b')) (from[b.dataset.w] ??= []).push([b.getBoundingClientRect(), b]);
+    this.live.className = `live${draft ? ' draft' : ''}${picked ? ' picked' : ''}`;
+    this.fill(this.live, words);
+    if (!move || still) return;
+    for (const b of this.live.querySelectorAll('b')) {
+      const was = from[b.dataset.w]?.shift()?.[0], is = b.getBoundingClientRect();
+      if (was) b.animate([{ transform: `translate(${was.left - is.left}px,${was.top - is.top}px)` }, { transform: 'none' }], { duration: 900, easing: 'cubic-bezier(.3,0,.1,1)' });
+      else b.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 500, delay: 350, easing: 'ease-out', fill: 'backwards' });
+    }
+    const box = this.live.getBoundingClientRect();
+    for (const [at, b] of Object.values(from).flat()) { // the words that went
+      b.style.cssText = `position:absolute;left:${at.left - box.left}px;top:${at.top - box.top}px`;
+      this.live.append(b);
+      b.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 260, easing: 'ease-out', fill: 'forwards' }).onfinish = () => b.remove();
+    }
+  }
+  /** The end of the text: x, the baseline, and the font size, in `parent`'s pixels. */
+  end(parent) {
+    const e = this.live.querySelector('.end').getBoundingClientRect(), p = parent.getBoundingClientRect();
+    return [e.left - p.left, e.bottom - p.top, parseFloat(getComputedStyle(this.live).fontSize)];
+  }
+}
+const canvasIn = parent => { const c = document.createElement('canvas'); c.setAttribute('aria-hidden', 'true'); parent.append(c); return c; };
+const allow = (id, yes) => $(id).setAttribute('aria-disabled', !yes);
+const press = (id, f) => $(id).addEventListener('click', () => { if ($(id).getAttribute('aria-disabled') !== 'true') f(); });
+
+// ---- The headline: a draft, sharpened in front of you. The green dot becomes its full stop.
+
+function headline() {
+  const h1 = $('title'), hero = h1.parentElement;
+  const DRAFT = 'make ur ai prompts better right where u type them';
+  const FINAL = 'Refine your AI prompts right where you type them';
+  h1.setAttribute('aria-label', FINAL + '.');
+  const text = new Text(h1, [DRAFT, FINAL]), canvas = canvasIn(hero);
+  canvas.style.cssText = 'width:100%;height:100%';
+  const size = () => parseFloat(getComputedStyle(h1).fontSize);
+  const stage = new Stage(canvas, {
+    keep: true, width: () => 0, scale: () => size() * .037,
+    home: state => { const [x, y, em] = text.end(hero); return state === 'done' ? [x + em * .155, y - em * .107] : [x + em * .3, y - em * .27]; },
+  });
+  let run = 0;
+  const finish = move => { text.set(FINAL, { move }); stage.show('done'); allow('heroP', false); allow('heroZ', true); };
+  const sharpen = async first => {
+    const me = ++run; allow('heroP', false); allow('heroZ', false);
+    text.set(DRAFT, { draft: true, picked: true });
+    await wait(first ? 500 : 80); if (me !== run) return;
+    stage.show('ready'); await wait(first ? 750 : 350); if (me !== run) return;
+    stage.show('working'); await wait(1150); if (me !== run) return;
+    finish(true);
+  };
+  press('heroP', () => sharpen(false));
+  press('heroZ', () => { run++; stage.show('cancel'); text.set(DRAFT, { draft: true, picked: true, move: true }); allow('heroP', true); allow('heroZ', false); });
+  $('heroKeys').hidden = false;
+  if (still) finish(false); else sharpen(true);
+}
+
+// ---- The question, with a real text field nobody sees, as in the app.
+
+function question() {
+  const box = $('stage'), line = $('line'), input = $('answer');
+  const DRAFT = 'make it faster, it takes ages when i open it', ASK = 'What is slow to open?';
+  const REWRITE = 'make the settings page load faster; it takes ages when I open it';
+  const text = new Text($('prompt'), [DRAFT, REWRITE]), canvas = canvasIn(line);
+  canvas.style.cssText = 'left:-20px;top:-20px;width:calc(100% + 40px);height:calc(100% + 40px)';
+  const scale = () => Math.min(1.6, Math.max(1.2, line.clientWidth / 520));
+  const fit = () => { line.style.height = ROW * scale() * (line.clientWidth < 700 ? 4 : 2) + 'px'; };
+  new ResizeObserver(fit).observe(box); fit();
+  const stage = new Stage(canvas, { scale, width: () => line.clientWidth - 16, home: () => [20 + 5 * scale(), 20 + 11 * scale()] });
+  let run = 0;
+  const mode = m => { allow('askP', m === 'draft'); allow('askEnter', m === 'ask'); allow('askEsc', m === 'ask' || m === 'busy'); allow('askZ', m === 'done'); input.readOnly = m !== 'ask'; input.tabIndex = m === 'ask' ? 0 : -1; };
+  const show = () => { if (stage.state === 'ask') stage.line(ASK, input.value, input.selectionStart, [input.selectionStart, input.selectionEnd]); };
+  const draft = move => { text.set(DRAFT, { draft: true, picked: true, move }); mode('draft'); };
+  const ask = async byUser => {
+    const me = ++run; mode('busy'); input.value = '';
+    stage.show('ready'); await wait(500); if (me !== run) return;
+    stage.show('working'); await wait(900); if (me !== run) return;
+    stage.show('ask'); mode('ask'); show();
+    if (byUser) { input.focus({ preventScroll: true }); $('say').textContent = ASK; }
+  };
+  const answer = async () => {
+    if (input.readOnly) return;
+    const me = ++run, said = input.value.trim().replace(/[.!?;,]+$/, ''); mode('busy');
+    stage.show('working'); await wait(1100); if (me !== run) return;
+    const out = `make ${said || 'it'} load faster; it takes ages when I open it`;
+    text.set(out, { move: true }); stage.show('done'); mode('done'); $('say').textContent = out;
+  };
+  const cancel = () => { run++; stage.show('cancel'); mode('draft'); };
+  line.addEventListener('submit', e => { e.preventDefault(); answer(); });
+  for (const e of ['input', 'select', 'keyup', 'click', 'focus']) input.addEventListener(e, show);
+  document.addEventListener('selectionchange', () => { if (document.activeElement === input) show(); });
+  press('askP', () => ask(true)); press('askEnter', answer); press('askEsc', cancel); press('askZ', () => draft(true));
+  $('askKeys').hidden = $('note').hidden = false;
+  draft();
+  const seen = new IntersectionObserver(([e]) => { if (e.isIntersecting) { seen.disconnect(); if (!run) ask(false); } }, { threshold: .6 });
+  seen.observe(box);
+}
+
+// ---- The real keys press the buttons of the demo in the middle of the screen.
+
+document.addEventListener('keydown', e => {
+  if (e.defaultPrevented || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+  const name = { p: 'P', z: 'Z', enter: 'Enter', escape: 'Esc' }[e.key.toLowerCase()], on = document.activeElement;
+  if (!name || on === $('answer') && !on.readOnly && name !== 'Esc') return; // typing the answer
+  if (name === 'Enter' && on.matches('a,button,summary')) return; // Enter already presses what has the focus
+  const demo = [['hero', $('title')], ['ask', $('stage')]].find(([, el]) => { const b = el.closest('section').getBoundingClientRect(); return b.top <= innerHeight / 2 && b.bottom > innerHeight / 2; });
+  const button = demo && $(demo[0] + name);
+  if (!button || button.getAttribute('aria-disabled') === 'true') return;
+  e.preventDefault();
+  button.firstChild.animate([{ transform: 'translateY(3px)' }, { transform: 'none' }], { duration: 260, easing: 'ease-out' });
+  button.click();
+});
+
+// ---- The ground: light or dark, from the section in the middle of the screen.
+
+const ground = new IntersectionObserver(seen => { for (const e of seen) if (e.isIntersecting) document.documentElement.classList.toggle('light', e.target.classList.contains('light')); }, { rootMargin: '-50% 0px' });
+document.querySelectorAll('section').forEach(e => ground.observe(e));
+
+// ---- A keyboard drawn in dots; the five keys that matter are keys. [label or 0, width]
+
+const n = (count, w = 1) => Array(count).fill([0, w]), gap = w => ['', w];
+$('board').innerHTML = [
+  [['Esc', 1], gap(1), ...n(4), gap(.5), ...n(4), gap(.5), ...n(4)],
+  [...n(13), [0, 2]],
+  [[0, 1.5], ...n(9), ['P', 1], ...n(2), [0, 1.5]],
+  [[0, 1.75], ...n(11), [0, 2.25]],
+  [[0, 2.25], ['Z', 1], ...n(9), [0, 2.75]],
+  [['Ctrl', 1.25], ['Win', 1.25], [0, 1.25], [0, 6.25], ...n(4, 1.25)],
+].map(row => `<div class="row">${row.map(([k, w]) => `<i style="--w:${w}" class="${k ? 'on' : k === '' ? 'gap' : ''}">${k ? `<b>${k}</b>` : ''}</i>`).join('')}</div>`).join('');
+
+headline(); question();
+}
+</script>
+</body>
+</html>
